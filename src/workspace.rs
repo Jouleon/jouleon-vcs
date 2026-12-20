@@ -236,7 +236,7 @@ impl Workspace {
             .to_json()
             .map_err(|e| VcsError::Invalid(e.to_string()))?;
         std::fs::create_dir_all(root)?;
-        gix::init(root).git()?;
+        git::init(root).git()?;
         std::fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/main\n")?;
         std::fs::write(root.join(MANIFEST_FILE), manifest)?;
         std::fs::write(root.join(".gitignore"), GITIGNORE)?;
@@ -253,7 +253,7 @@ impl Workspace {
     /// [`VcsError::NotAWorkspace`] if `root` is not the top of a Git working tree or has no
     /// `jouleon-workspace.json`.
     pub fn open(root: &Path) -> Result<Self, VcsError> {
-        let repo = gix::open(root)
+        let repo = git::open(root)
             .map_err(|e| VcsError::NotAWorkspace(format!("{}: {e}", root.display())))?;
         let workdir = repo
             .workdir()
@@ -294,7 +294,7 @@ impl Workspace {
         let adv = remote.list(false)?;
         std::fs::create_dir_all(root)?;
         let result = (|| {
-            let repo = gix::init(root).git()?;
+            let repo = git::init(root).git()?;
             let branch = adv
                 .head_symref()
                 .or_else(|| {
@@ -312,7 +312,7 @@ impl Workspace {
                 .unwrap_or_else(|| "refs/heads/main".into());
             std::fs::write(repo.git_dir().join("HEAD"), format!("ref: {branch}\n"))?;
             write_remote_config(&repo, &display_url(url))?;
-            let repo = gix::open(root).git()?;
+            let repo = git::open(root).git()?;
             let w = Workspace {
                 root: root.to_path_buf(),
                 repo,
@@ -344,7 +344,7 @@ impl Workspace {
     }
 
     fn reopen(&mut self) -> Result<(), VcsError> {
-        self.repo = gix::open(&self.root).git()?;
+        self.repo = git::open(&self.root).git()?;
         Ok(())
     }
 

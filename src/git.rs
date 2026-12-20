@@ -211,6 +211,40 @@ pub(crate) fn ref_target(repo: &gix::Repository, name: &str) -> Result<Option<Ob
     }
 }
 
+/// Opens the repository at `path` with a committer identity for the reflog: Git needs one to
+/// update references, and a device without `user.name` / `user.email` (a fresh phone, a CI
+/// runner) has none. The fallback `Jouleon <jouleon@localhost>` lives only in memory; it is
+/// never written to the repository's config, and commits carry the caller's
+/// [`crate::Signature`] anyway.
+pub(crate) fn open(
+    path: &std::path::Path,
+) -> Result<gix::Repository, Box<dyn std::error::Error + Send + Sync>> {
+    let mut repo = gix::open(path)?;
+    ensure_identity(&mut repo);
+    Ok(repo)
+}
+
+/// [`open`] for a new repository.
+pub(crate) fn init(
+    path: &std::path::Path,
+) -> Result<gix::Repository, Box<dyn std::error::Error + Send + Sync>> {
+    let mut repo = gix::init(path)?;
+    ensure_identity(&mut repo);
+    Ok(repo)
+}
+
+fn ensure_identity(repo: &mut gix::Repository) {
+    use gix::config::tree::Committer;
+    if matches!(repo.committer(), Some(Ok(_))) {
+        return;
+    }
+    let mut cfg = repo.config_snapshot_mut();
+    // Both values are valid for their keys, so these cannot fail.
+    let _ = cfg.set_value(&Committer::NAME, "Jouleon");
+    let _ = cfg.set_value(&Committer::EMAIL, "jouleon@localhost");
+    let _ = cfg.commit();
+}
+
 /// Sets reference `name` to `id`. `expected`: `None` = any previous value, `Some(None)` = must
 /// not exist, `Some(Some(old))` = must currently be `old`.
 pub(crate) fn set_ref(

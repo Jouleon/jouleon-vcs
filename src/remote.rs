@@ -71,7 +71,7 @@ impl Remote {
     }
 
     fn open_local(path: &std::path::Path) -> Result<gix::Repository, VcsError> {
-        gix::open(path).map_err(|e| {
+        crate::git::open(path).map_err(|e| {
             VcsError::Network(format!(
                 "cannot open the repository {}: {e}",
                 path.display()
