@@ -221,10 +221,7 @@ pub(crate) fn receive_request(adv: &Advertisement, commands: &[Command], pack: &
 pub(crate) type Report = Vec<(String, Result<(), String>)>;
 
 /// Status of each reference after a push: `(name, Ok(()) or Err(reason))`.
-pub(crate) fn parse_report_status(
-    body: &[u8],
-    side_band: bool,
-) -> Result<Report, VcsError> {
+pub(crate) fn parse_report_status(body: &[u8], side_band: bool) -> Result<Report, VcsError> {
     let report: Vec<u8> = if side_band {
         let mut r = Reader::new(body);
         let mut inner = Vec::new();

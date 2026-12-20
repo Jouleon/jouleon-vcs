@@ -1288,6 +1288,7 @@ dependencies = [
 [[package]]
 name = "jouleon-core"
 version = "3.0.0"
+source = "git+https://github.com/jouleon/jouleon-core?tag=v3.0.0#2e4ac37b9c90a4cf2b9056915b3c91f0fc829a32"
 dependencies = [
  "serde",
 ]
@@ -1295,6 +1296,7 @@ dependencies = [
 [[package]]
 name = "jouleon-fem2d"
 version = "3.0.0"
+source = "git+https://github.com/jouleon/jouleon-fem2d?tag=v3.0.0#8d556c1a3c39dae9f08d83bdcd0a55ab98c876e9"
 dependencies = [
  "jouleon-core",
  "num-complex",
@@ -2255,7 +2257,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "jouleon-surrogate"
-version = "3.1.0"

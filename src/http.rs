@@ -45,24 +45,7 @@ impl HttpRemote {
     pub fn new(url: &str, credentials: Option<&Credentials>) -> Result<Self, VcsError> {
         let (clean, from_url) = split_userinfo(url);
         let creds = credentials.cloned().or(from_url);
-        let timeout = Some(Duration::from_secs(60));
-        let mut config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_recv_response(timeout)
-            .timeout_per_read(timeout)
-            .proxy(ureq::Proxy::try_from_env())
-            // GitHub serves the smart protocol only to user agents that start with "git/".
-            .user_agent(concat!(
-                "git/2.0 (jouleon-vcs ",
-                env!("CARGO_PKG_VERSION"),
-                ")"
-            ));
-        if clean.starts_with("https://") {
-            config = config.tls_config(tls_config());
-        } else if !clean.starts_with("http://") {
-            return Err(VcsError::Invalid(format!("not an http(s) URL: {clean}")));
-        }
+        let agent = agent(&clean)?;
         let auth = creds.map(|c| {
             use std::fmt::Write;
             let raw = format!("{}:{}", c.username, c.token);
@@ -71,7 +54,7 @@ impl HttpRemote {
             s
         });
         Ok(HttpRemote {
-            agent: config.build().new_agent(),
+            agent,
             url: clean.trim_end_matches('/').to_string(),
             auth,
         })
@@ -151,6 +134,30 @@ impl HttpRemote {
     fn network(&self, e: ureq::Error) -> VcsError {
         VcsError::Network(format!("{}: {e}", self.url))
     }
+}
+
+/// The HTTP client for requests to `url`: timeouts, proxy from the environment, Git user agent
+/// and, for `https://`, rustls with the system's root certificates.
+pub(crate) fn agent(url: &str) -> Result<ureq::Agent, VcsError> {
+    let timeout = Some(Duration::from_secs(60));
+    let mut config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(timeout)
+        .timeout_per_read(timeout)
+        .proxy(ureq::Proxy::try_from_env())
+        // GitHub serves the smart protocol only to user agents that start with "git/".
+        .user_agent(concat!(
+            "git/2.0 (jouleon-vcs ",
+            env!("CARGO_PKG_VERSION"),
+            ")"
+        ));
+    if url.starts_with("https://") {
+        config = config.tls_config(tls_config());
+    } else if !url.starts_with("http://") {
+        return Err(VcsError::Invalid(format!("not an http(s) URL: {url}")));
+    }
+    Ok(config.build().new_agent())
 }
 
 /// `url` without `user:password@`, and those credentials if present.

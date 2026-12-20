@@ -26,6 +26,8 @@
 //!
 //! No physics: files are compared and chosen, never recalculated.
 
+#[cfg(feature = "https")]
+pub mod device_flow;
 mod error;
 mod git;
 #[cfg(feature = "https")]
