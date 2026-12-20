@@ -1307,6 +1307,7 @@ dependencies = [
 [[package]]
 name = "jouleon-io"
 version = "3.1.0"
+source = "git+https://github.com/jouleon/jouleon-io?tag=v3.1.0#1226a633cfc3d2191024d8511cd76d671359eb69"
 dependencies = [
  "jouleon-core",
  "jouleon-fem2d",
@@ -1318,6 +1319,7 @@ dependencies = [
 [[package]]
 name = "jouleon-library"
 version = "3.1.0"
+source = "git+https://github.com/jouleon/jouleon-library?tag=v3.1.0#eb84f02e1df352e0c615d362294f1116eecb6664"
 dependencies = [
  "jouleon-core",
  "pdf-extract",
