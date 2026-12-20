@@ -437,3 +437,52 @@ fn command_line_git_sees_a_valid_clean_repository() {
     ));
     assert!(a.root().join("README.md").is_file());
 }
+
+#[test]
+fn network_folder_remote_files_at_a_tag_and_discard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let remote_dir = tmp.path().join("share").join("team.git");
+    Workspace::init_bare_remote(&remote_dir).unwrap();
+    // A folder that already holds files is refused.
+    assert!(Workspace::init_bare_remote(&remote_dir).is_err());
+    let mut a = Workspace::init(&tmp.path().join("a"), "Team", &ada()).unwrap();
+    write(&a, PROJECT, &project(|_| {}));
+    write(&a, "library/parts/example-a.json", "{}\n");
+    a.commit_all("Add buck and a part", &ada())
+        .unwrap()
+        .unwrap();
+    a.create_tag("library/v1.0.0", "First", &ada()).unwrap();
+    a.set_remote(remote_dir.to_str().unwrap()).unwrap();
+    assert!(matches!(a.push(None).unwrap(), PushOutcome::Pushed { .. }));
+    let b =
+        Workspace::clone_from(remote_dir.to_str().unwrap(), &tmp.path().join("b"), None).unwrap();
+    assert_eq!(b.current_branch().unwrap().as_deref(), Some("main"));
+
+    // files_at lists the files of a revision below a prefix.
+    write(&a, "library/parts/example-b.json", "{}\n");
+    a.commit_all("Add part b", &ada()).unwrap().unwrap();
+    assert_eq!(
+        a.files_at("library/v1.0.0", "library/parts/").unwrap(),
+        vec!["library/parts/example-a.json"]
+    );
+    assert_eq!(a.files_at("main", "library/parts/").unwrap().len(), 2);
+
+    // discard_changes: changed, deleted and new files return to HEAD; a limited discard
+    // leaves the other files alone.
+    write(&a, PROJECT, &project(set_op("f_sw", 300e3)));
+    std::fs::remove_file(a.root().join("library/parts/example-a.json")).unwrap();
+    write(&a, "projects/new.jouleon", "{}\n");
+    let only = vec!["projects/new.jouleon".to_string()];
+    assert_eq!(a.discard_changes(Some(&only)).unwrap(), only);
+    assert!(!a.root().join("projects/new.jouleon").exists());
+    assert_eq!(a.status().unwrap().changes.len(), 2);
+    let mut all = a.discard_changes(None).unwrap();
+    all.sort();
+    assert_eq!(all, vec!["library/parts/example-a.json", PROJECT]);
+    assert!(a.status().unwrap().changes.is_empty());
+    assert_eq!(
+        read_project(&a)["study"]["operating_point"]["f_sw"],
+        json!(200000.0)
+    );
+    assert!(a.discard_changes(None).unwrap().is_empty());
+}

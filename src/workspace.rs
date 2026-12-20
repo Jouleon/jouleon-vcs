@@ -605,8 +605,16 @@ impl Workspace {
         Ok(())
     }
 
-    /// Makes the working tree match `new` (files of `old` that are not in `new` are removed).
+    /// Makes the working tree match `new` (files of `old` that are not in `new` are removed)
+    /// and writes the index for `new`.
     fn checkout(&self, old: &Files, new: &Files) -> Result<(), VcsError> {
+        self.write_worktree(old, new)?;
+        let tree = git::write_files(&self.repo, new)?;
+        self.write_index(tree)
+    }
+
+    /// Makes the working tree match `new` (files of `old` that are not in `new` are removed).
+    fn write_worktree(&self, old: &Files, new: &Files) -> Result<(), VcsError> {
         for (path, (id, _)) in new {
             if old.get(path).map(|e| e.0) == Some(*id) && self.root.join(path).is_file() {
                 continue;
@@ -636,8 +644,7 @@ impl Workspace {
                 }
             }
         }
-        let tree = git::write_files(&self.repo, new)?;
-        self.write_index(tree)
+        Ok(())
     }
 
     fn require_clean(&self) -> Result<(), VcsError> {
@@ -1225,6 +1232,84 @@ impl Workspace {
             }
             None => Ok(None),
         }
+    }
+
+    /// The paths of all files at revision `rev` that start with `prefix` (e.g.
+    /// `library/parts/`; empty for all), sorted.
+    pub fn files_at(&self, rev: &str, prefix: &str) -> Result<Vec<String>, VcsError> {
+        let files = git::files(
+            &self.repo,
+            git::commit(&self.repo, self.resolve(rev)?)?.tree,
+        )?;
+        Ok(files
+            .keys()
+            .filter(|p| p.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+
+    /// Throws away uncommitted changes: changed and deleted files get their committed content
+    /// back, new files are removed. `paths` limits this to those files; `None` means all.
+    /// Returns the paths that changed on disk.
+    pub fn discard_changes(&self, paths: Option<&[String]>) -> Result<Vec<String>, VcsError> {
+        let head = self.head_files()?;
+        let work = self.worktree_files(&head)?;
+        let mut changed: Vec<String> = Self::compare(&head, &work)
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        if let Some(only) = paths {
+            changed.retain(|p| only.contains(p));
+        }
+        if changed.is_empty() {
+            return Ok(changed);
+        }
+        // `checkout` writes `new` over `old`; untouched paths keep their worktree state.
+        let mut old = Files::new();
+        let mut new = head.clone();
+        for p in &changed {
+            if let Some(e) = work.get(p) {
+                old.insert(p.clone(), *e);
+            }
+        }
+        for (p, e) in &work {
+            if !changed.contains(p) {
+                old.insert(p.clone(), *e);
+                new.insert(p.clone(), *e);
+            }
+        }
+        for p in head.keys() {
+            if !changed.contains(p) && !work.contains_key(p) {
+                // Deleted on disk but not discarded: keep it deleted.
+                new.remove(p);
+            }
+        }
+        self.write_worktree(&old, &new)?;
+        // The index reflects HEAD, as after every commit.
+        let tree = git::commit(
+            &self.repo,
+            self.head_id()?
+                .ok_or_else(|| VcsError::Invalid("the workspace has no commit yet".into()))?,
+        )?
+        .tree;
+        self.write_index(tree)?;
+        Ok(changed)
+    }
+
+    /// Creates an empty bare repository at `dir` that can serve as the remote of a workspace,
+    /// e.g. a folder on a network drive (`Workspace::set_remote(dir)`).
+    ///
+    /// # Errors
+    ///
+    /// [`VcsError::Invalid`] if `dir` exists and is not empty.
+    pub fn init_bare_remote(dir: &Path) -> Result<(), VcsError> {
+        if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
+            return Err(VcsError::Invalid(format!("{} is not empty", dir.display())));
+        }
+        std::fs::create_dir_all(dir)?;
+        gix::init_bare(dir).git()?;
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        Ok(())
     }
 
     /// Restores `path` to its state at revision `rev` (removes it if it did not exist there)
