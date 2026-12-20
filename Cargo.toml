@@ -1,0 +1,46 @@
+[package]
+name = "jouleon-vcs"
+description = "Git workspaces for Jouleon projects and libraries: commit, sync, merge by meaning, branches and tags"
+version = "3.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/jouleon/jouleon-vcs"
+homepage = "https://github.com/jouleon/jouleon"
+rust-version = "1.95"
+readme = "README.md"
+keywords = ["power-electronics", "git", "sync", "merge", "version-control"]
+categories = ["development-tools", "science"]
+
+[dependencies]
+# Git tags of the public repos (stage A of the multi-repo plan); the `version` makes the switch
+# to crates.io (stage B) a one-line change. Local work across repos: `[patch]` written by
+# `scripts/workspace.sh` in the umbrella repo jouleon/jouleon.
+jouleon-io = { path = "../jouleon-io", version = "3.1.0" } # DEV: becomes git tag v3.1.0
+jouleon-library = { path = "../jouleon-library", version = "3.1.0" } # DEV
+# Local Git work (objects, refs, trees, commits, merge base, history, pack indexing). gitoxide,
+# MIT OR Apache-2.0, pure Rust, builds for aarch64-linux-android. Without its network features:
+# gix 0.91 cannot push, and its HTTP transport needs reqwest 0.13 with aws-lc and the platform
+# verifier (Java glue on Android). The smart-HTTP protocol is in src/http.rs instead (G0 report,
+# jouleon/jouleon#351).
+gix = { version = "0.91", default-features = false, features = ["revision", "excludes", "index", "sha1"] }
+# Indexing received packs (`Bundle::write_to_directory`); the same crate gix uses, named here only
+# to switch on its `streaming-input` feature, which gix enables only with its network features.
+gix-pack = { version = "0.78", default-features = false, features = ["streaming-input"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# HTTPS for fetch and push (feature `https`, default on): the same client as the cloud backend of
+# jouleon-llm. ureq (MIT OR Apache-2.0, blocking, no async runtime), rustls (Apache-2.0 OR ISC OR
+# MIT) with the ring provider (Apache-2.0 AND ISC), roots from the operating system
+# (rustls-native-certs, Apache-2.0 OR ISC OR MIT), on Android from the system store folders.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+
+[features]
+default = ["https"]
+# Remotes over http(s). Without it only local remotes (a path or file://) work.
+https = ["dep:ureq", "dep:rustls", "dep:rustls-native-certs"]
+
+[dev-dependencies]
+# Temporary folders for workspaces and bare remotes in the tests. MIT OR Apache-2.0.
+tempfile = "3"
