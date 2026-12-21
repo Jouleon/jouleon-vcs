@@ -4,6 +4,15 @@ All notable changes to `jouleon-vcs` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.2] - 2026-12-21
+
+### Fixed
+
+- A file saved while `pull` downloads is no longer overwritten: `pull` checks the working tree
+  again after the download and returns `VcsError::UncommittedChanges`.
+- A process that is killed while `pull` or `merge_branch` writes the files no longer makes the
+  next commit undo the pulled changes: the files are written first, the branch moves last.
+
 ## [3.0.1] - 2026-12-20
 
 ### Changed

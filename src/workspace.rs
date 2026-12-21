@@ -746,9 +746,23 @@ impl Workspace {
         author: &Signature,
         res: &Resolutions,
     ) -> Result<PullOutcome, VcsError> {
+        self.pull_then(creds, author, res, |_| {})
+    }
+
+    /// [`Self::pull`]; `fetched` runs after the download (tests save a file there).
+    fn pull_then(
+        &mut self,
+        creds: Option<&Credentials>,
+        author: &Signature,
+        res: &Resolutions,
+        fetched: impl FnOnce(&Self),
+    ) -> Result<PullOutcome, VcsError> {
         self.require_clean()?;
         self.fetch(creds)?;
         self.reopen()?;
+        fetched(self);
+        // The download can take long; a file saved meanwhile must not be overwritten below.
+        self.require_clean()?;
         let branch = self
             .current_branch()?
             .ok_or_else(|| VcsError::Invalid("no branch is checked out".into()))?;
@@ -777,6 +791,10 @@ impl Workspace {
         )
     }
 
+    /// Merges the commit `theirs` into the current branch. The files are written before the
+    /// branch moves: if the process is killed in between, the merged state shows as open changes
+    /// on the old commit and the next commit and pull keep it. The other way round, the old
+    /// files on the new commit would look like changes that undo what was pulled.
     fn merge_commit(
         &mut self,
         theirs: ObjectId,
@@ -787,8 +805,8 @@ impl Workspace {
         let head_files = self.head_files()?;
         let Some(ours) = self.head_id()? else {
             let files = git::files(&self.repo, git::commit(&self.repo, theirs)?.tree)?;
-            self.move_head(theirs, None)?;
             self.checkout(&head_files, &files)?;
+            self.move_head(theirs, None)?;
             return Ok(PullOutcome::FastForward {
                 head: theirs.to_string(),
             });
@@ -798,8 +816,8 @@ impl Workspace {
         }
         if git::is_ancestor(&self.repo, ours, theirs)? {
             let files = git::files(&self.repo, git::commit(&self.repo, theirs)?.tree)?;
-            self.move_head(theirs, Some(ours))?;
             self.checkout(&head_files, &files)?;
+            self.move_head(theirs, Some(ours))?;
             return Ok(PullOutcome::FastForward {
                 head: theirs.to_string(),
             });
@@ -815,8 +833,8 @@ impl Workspace {
                 let tree = git::write_files(&self.repo, &files)?;
                 let id =
                     git::write_commit(&self.repo, tree, &[ours, theirs], &author.line(), message)?;
-                self.move_head(id, Some(ours))?;
                 self.checkout(&head_files, &files)?;
+                self.move_head(id, Some(ours))?;
                 Ok(PullOutcome::Merged {
                     head: id.to_string(),
                 })
@@ -1508,5 +1526,40 @@ mod tests {
                 1_700_000_000
             )
         );
+    }
+
+    /// A file saved while the download runs stops the pull; the saved text stays as it is.
+    #[test]
+    fn a_file_saved_during_the_download_is_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let me = Signature {
+            name: "Ada".into(),
+            email: "ada@example.com".into(),
+        };
+        let remote = tmp.path().join("remote.git");
+        Workspace::init_bare_remote(&remote).unwrap();
+        let url = remote.display().to_string();
+        let mut a = Workspace::init(&tmp.path().join("a"), "Team", &me).unwrap();
+        a.set_remote(&url).unwrap();
+        a.push(None).unwrap();
+        let mut b = Workspace::clone_from(&url, &tmp.path().join("b"), None).unwrap();
+
+        let file = "projects/notes.md";
+        std::fs::create_dir_all(a.root().join("projects")).unwrap();
+        std::fs::write(a.root().join(file), "from A").unwrap();
+        a.commit_all("Add notes", &me).unwrap().unwrap();
+        a.push(None).unwrap();
+
+        let before = b.status().unwrap().head;
+        let pulled = b.pull_then(None, &me, &Resolutions::default(), |w| {
+            std::fs::create_dir_all(w.root().join("projects")).unwrap();
+            std::fs::write(w.root().join(file), "from B").unwrap();
+        });
+        assert!(matches!(pulled, Err(VcsError::UncommittedChanges(_))));
+        assert_eq!(
+            std::fs::read_to_string(b.root().join(file)).unwrap(),
+            "from B"
+        );
+        assert_eq!(b.status().unwrap().head, before);
     }
 }
