@@ -240,6 +240,37 @@ fn pull_needs_a_clean_working_tree() {
     ));
 }
 
+/// A pull that breaks off while it writes the files (here: a folder is in the way; the same as a
+/// killed process) leaves the branch where it was, so nothing that was pulled is undone by the
+/// next commit.
+#[test]
+fn an_interrupted_pull_never_undoes_the_remote_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut a, mut b, _) = two_devices(&tmp);
+    let new = "projects/zz.jouleon";
+    write(&a, PROJECT, &project(|p| p["name"] = json!("Renamed by A")));
+    write(&a, new, &project(|_| {}));
+    a.commit_all("Rename and add", &ada()).unwrap().unwrap();
+    a.push(None).unwrap();
+
+    let before = b.status().unwrap().head;
+    let blocker = b.root().join(new);
+    std::fs::create_dir_all(&blocker).unwrap();
+    assert!(b.pull(None, &bob(), &Resolutions::default()).is_err());
+    assert_eq!(b.status().unwrap().head, before, "the branch did not move");
+
+    // The next automatic sync: commit what is there, pull, push. A's change survives.
+    std::fs::remove_dir(&blocker).unwrap();
+    b.commit_all("Auto", &bob()).unwrap();
+    b.pull(None, &bob(), &Resolutions::default()).unwrap();
+    b.push(None).unwrap();
+    a.pull(None, &ada(), &Resolutions::default()).unwrap();
+    for w in [&a, &b] {
+        assert_eq!(read_project(w)["name"], "Renamed by A");
+        assert!(w.root().join(new).is_file());
+    }
+}
+
 #[test]
 fn tags_mark_versions_and_compare_shows_exactly_the_changed_parameters() {
     let tmp = tempfile::tempdir().unwrap();
