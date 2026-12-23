@@ -1306,8 +1306,8 @@ dependencies = [
 
 [[package]]
 name = "jouleon-io"
-version = "3.2.0"
-source = "git+https://github.com/jouleon/jouleon-io?tag=v3.2.0#66a11eab16db096ac474c16e3df8b6d6b93b40be"
+version = "3.2.1"
+source = "git+https://github.com/jouleon/jouleon-io?tag=v3.2.1#ca6889f1456e1ced9e0c654efc96593cae03285c"
 dependencies = [
  "jouleon-core",
  "jouleon-fem2d",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "jouleon-vcs"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "gix",
  "gix-pack",
