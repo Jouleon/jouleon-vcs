@@ -1392,8 +1392,8 @@ dependencies = [
 
 [[package]]
 name = "jouleon-io"
-version = "4.3.0"
-source = "git+https://github.com/jouleon/jouleon-io?tag=v4.3.0#5227b22ce07c15d81dc1d05e39d700a9ae11a395"
+version = "4.3.1"
+source = "git+https://github.com/jouleon/jouleon-io?tag=v4.3.1#34f96eb194a329d5a2837812d93363d9c1c77710"
 dependencies = [
  "jouleon-core",
  "jouleon-fem2d",
@@ -1406,8 +1406,8 @@ dependencies = [
 
 [[package]]
 name = "jouleon-library"
-version = "3.2.0"
-source = "git+https://github.com/jouleon/jouleon-library?tag=v3.2.0#346a1f6b450f0327e79b6c6eafb452f812cfcf07"
+version = "3.3.0"
+source = "git+https://github.com/jouleon/jouleon-library?tag=v3.3.0#4b658cfb3fd3d1fd0109e0bbd5aa3b71a3ef16ba"
 dependencies = [
  "jouleon-core",
  "pdf-extract",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "jouleon-vcs"
-version = "3.0.9"
+version = "3.0.10"
 dependencies = [
  "gix",
  "gix-pack",
