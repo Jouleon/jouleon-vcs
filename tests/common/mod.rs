@@ -6,7 +6,7 @@ use jouleon_vcs::{Signature, Workspace};
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// A small buck project (format 13, inputs only).
+/// A small buck project (format 14, inputs only).
 pub const BUCK: &str = r#"{"format_version": 14, "name": "Buck 48 V to 12 V", "units": "si",
  "parts": [{"id": "high_side", "library_id": "example-si-100v", "kind": "mosfet"},
            {"id": "low_side", "library_id": "example-si-100v", "kind": "mosfet"}],
