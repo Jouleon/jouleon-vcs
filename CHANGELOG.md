@@ -4,6 +4,14 @@ All notable changes to `jouleon-vcs` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-12-25
+
+### Changed
+
+- Requires jouleon-io 5.0.0 (project format 15: inductor for every topology with a filter inductor,
+  series resistance of the output capacitor) and jouleon-library 3.4.0. A workspace written with
+  this version needs it to be read again.
+
 ## [3.0.11] - 2026-12-25
 
 ### Changed
