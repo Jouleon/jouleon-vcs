@@ -1392,12 +1392,13 @@ dependencies = [
 
 [[package]]
 name = "jouleon-io"
-version = "5.0.1"
-source = "git+https://github.com/jouleon/jouleon-io?tag=v5.0.1#54b34c0219a07f67de83ff51ce17a4b4c448c595"
+version = "5.1.0"
+source = "git+https://github.com/jouleon/jouleon-io?tag=v5.1.0#5489cfb77554aa52adbd867554d8af7867a113af"
 dependencies = [
  "jouleon-core",
  "jouleon-fem2d",
  "jouleon-library",
+ "jouleon-sketch",
  "rhai",
  "roxmltree",
  "serde",
@@ -1416,8 +1417,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jouleon-sketch"
+version = "5.1.0"
+source = "git+https://github.com/jouleon/jouleon-io?tag=v5.1.0#5489cfb77554aa52adbd867554d8af7867a113af"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "jouleon-vcs"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "gix",
  "gix-pack",
