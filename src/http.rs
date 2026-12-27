@@ -56,7 +56,7 @@ impl HttpRemote {
         let (clean, from_url) = split_userinfo(url);
         let creds = credentials.cloned().or(from_url);
         let agent = agent(&clean)?;
-        if creds.is_some() && !clean.starts_with("https://") && !is_loopback(&clean) {
+        if creds.is_some() && !keeps_secrets(&clean) {
             return Err(VcsError::Invalid(format!(
                 "{clean} is not encrypted, so the credentials are not sent; use an https:// \
                  address"
@@ -181,7 +181,7 @@ pub(crate) fn agent(url: &str) -> Result<ureq::Agent, VcsError> {
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(timeout)
         .timeout_per_read(timeout)
-        .proxy(ureq::Proxy::try_from_env())
+        .proxy(proxy_for(url, ureq::Proxy::try_from_env()))
         // GitHub serves the smart protocol only to user agents that start with "git/".
         .user_agent(concat!(
             "git/2.0 (jouleon-vcs ",
@@ -194,6 +194,17 @@ pub(crate) fn agent(url: &str) -> Result<ureq::Agent, VcsError> {
         return Err(VcsError::Invalid(format!("not an http(s) URL: {url}")));
     }
     Ok(config.build().new_agent())
+}
+
+/// The proxy for `url`: requests to this computer stay on it.
+fn proxy_for(url: &str, from_env: Option<ureq::Proxy>) -> Option<ureq::Proxy> {
+    from_env.filter(|_| !is_loopback(url))
+}
+
+/// Whether nobody on the way can read what goes to `url` (without user info): https, or this
+/// computer.
+pub(crate) fn keeps_secrets(url: &str) -> bool {
+    url.starts_with("https://") || is_loopback(url)
 }
 
 /// Whether `url` (without user info) names this computer.
@@ -364,6 +375,14 @@ mod tests {
             .to_string();
         assert!(e.contains("not encrypted") && !e.contains("s3cret"), "{e}");
         assert!(HttpRemote::new("http://example.com/x.git", None).is_ok());
+    }
+
+    #[test]
+    fn requests_to_this_computer_use_no_proxy() {
+        let proxy = || Some(ureq::Proxy::new("http://proxy.example:3128").unwrap());
+        assert!(proxy_for("http://localhost:3000/x.git", proxy()).is_none());
+        assert!(proxy_for("http://example.com/x.git", proxy()).is_some());
+        assert!(proxy_for("https://example.com/x.git", proxy()).is_some());
     }
 
     #[test]

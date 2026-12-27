@@ -95,6 +95,11 @@ pub fn poll(host: &str, client_id: &str, device_code: &str) -> Result<DevicePoll
 }
 
 fn post_form(url: &str, form: &[(&str, &str)]) -> Result<String, VcsError> {
+    if !crate::http::keeps_secrets(url) {
+        return Err(VcsError::Invalid(format!(
+            "{url} is not encrypted, so it cannot be used to sign in; use an https:// address"
+        )));
+    }
     let agent = crate::http::agent(url)?;
     let mut resp = agent
         .post(url)
@@ -176,6 +181,12 @@ fn parse_poll(body: &str) -> Result<DevicePoll, VcsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signs_in_over_an_encrypted_connection_only() {
+        let e = post_form("http://example.com/login/device/code", &[]).unwrap_err();
+        assert!(e.to_string().contains("not encrypted"), "{e}");
+    }
 
     // Answers as documented in GitHub's "Authorizing OAuth apps" (device flow) and RFC 8628 §3.
     #[test]
