@@ -29,6 +29,7 @@ All notable changes to `jouleon-vcs` are listed here. The format follows
   with this version on a device that has the workspace: this removes the files from the branch.
 - `Workspace::commit_all` refuses a new or changed file over 100 MiB, which other devices could not
   fetch.
+- Pin jouleon-io 5.1.1 and jouleon-library 3.4.2.
 
 ## [3.1.2] - 2026-12-26
 
