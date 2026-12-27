@@ -12,6 +12,11 @@ use gix::objs::Kind;
 use gix::ObjectId;
 use std::collections::HashSet;
 
+/// Largest pack that is received, and largest object in one, in bytes (128 MiB each). A
+/// workspace is far smaller; the limits keep a remote from filling the memory, also with a small
+/// pack whose objects unpack to a large size.
+pub(crate) const MAX_PACK: usize = 128 << 20;
+
 /// The objects reachable from `tips` that are not reachable from `haves` (commits, their trees
 /// and blobs, and annotated tag objects among `tips`), in an order a pack accepts.
 ///
@@ -138,8 +143,17 @@ pub(crate) fn write_pack(
     Ok(pack)
 }
 
-/// Indexes the pack `data` into the repository's object database (`objects/pack/`).
+/// Indexes the pack `data` into the repository's object database (`objects/pack/`). Objects
+/// larger than [`MAX_PACK`] are refused.
 pub(crate) fn import_pack(repo: &gix::Repository, data: &[u8]) -> Result<(), VcsError> {
+    import_pack_with_limit(repo, data, MAX_PACK)
+}
+
+fn import_pack_with_limit(
+    repo: &gix::Repository,
+    data: &[u8],
+    max_object: usize,
+) -> Result<(), VcsError> {
     if data.is_empty() || data.get(8..12) == Some(&[0, 0, 0, 0]) {
         return Ok(()); // no pack, or a pack without objects
     }
@@ -154,8 +168,31 @@ pub(crate) fn import_pack(repo: &gix::Repository, data: &[u8]) -> Result<(), Vcs
         &interrupt,
         None::<gix::objs::find::Never>,
         repo.object_hash(),
-        gix_pack::bundle::write::Options::default(),
+        gix_pack::bundle::write::Options {
+            alloc_limit_bytes: Some(max_object),
+            ..Default::default()
+        },
     )
     .git()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small pack with a large object: 8 MiB of zeros take a few KiB.
+    #[test]
+    fn an_object_over_the_limit_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = git::init(&tmp.path().join("from")).unwrap();
+        let id = git::write(&from, Kind::Blob, &vec![0; 8 << 20]).unwrap();
+        let pack = write_pack(&from, &[id]).unwrap();
+        assert!(pack.len() < 64 << 10, "{}", pack.len());
+        let to = git::init(&tmp.path().join("to")).unwrap();
+        assert!(import_pack_with_limit(&to, &pack, 4 << 20).is_err());
+        import_pack_with_limit(&to, &pack, 16 << 20).unwrap();
+        let to = git::open(&tmp.path().join("to")).unwrap();
+        assert_eq!(git::read(&to, id).unwrap().1.len(), 8 << 20);
+    }
 }

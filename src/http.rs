@@ -12,8 +12,12 @@ use crate::{Credentials, VcsError};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Largest response read into memory (1 GiB); a workspace is far smaller.
-const MAX_RESPONSE: u64 = 1 << 30;
+/// Largest reference advertisement or push report read into memory (16 MiB, some 200 000
+/// references).
+const MAX_REPLY: u64 = 16 << 20;
+
+/// Most of an error page that is read (64 KiB); the message shows the first 200 characters.
+const MAX_ERROR_PAGE: u64 = 64 << 10;
 
 /// Git services.
 #[derive(Debug, Clone, Copy)]
@@ -39,13 +43,25 @@ pub(crate) struct HttpRemote {
 }
 
 impl HttpRemote {
-    /// A client for `url` (`https://…`; plain `http://` too, for test servers and intranets).
+    /// A client for `url` (`https://…`; plain `http://` too, without credentials).
     /// User info in the URL (`https://user:token@host/…`) is used as credentials when
     /// `credentials` is `None`, and removed from the URL.
+    ///
+    /// # Errors
+    ///
+    /// [`VcsError::Invalid`] for another scheme, and for credentials with a plain `http://` URL
+    /// unless the host is this computer (`localhost`, `127.0.0.1`, `[::1]`): anyone on the way
+    /// could read them. Same rule as the cloud backend of `jouleon-llm`.
     pub fn new(url: &str, credentials: Option<&Credentials>) -> Result<Self, VcsError> {
         let (clean, from_url) = split_userinfo(url);
         let creds = credentials.cloned().or(from_url);
         let agent = agent(&clean)?;
+        if creds.is_some() && !clean.starts_with("https://") && !is_loopback(&clean) {
+            return Err(VcsError::Invalid(format!(
+                "{clean} is not encrypted, so the credentials are not sent; use an https:// \
+                 address"
+            )));
+        }
         let auth = creds.map(|c| {
             use std::fmt::Write;
             let raw = format!("{}:{}", c.username, c.token);
@@ -68,7 +84,7 @@ impl HttpRemote {
             req = req.header("Authorization", a);
         }
         let resp = req.call().map_err(|e| self.network(e))?;
-        let (ctype, body) = self.read(resp)?;
+        let (ctype, body) = self.read(resp, MAX_REPLY)?;
         let want = format!("application/x-{}-advertisement", service.name());
         if !ctype.starts_with(&want) {
             return Err(VcsError::Protocol(format!(
@@ -94,12 +110,18 @@ impl HttpRemote {
             req = req.header("Authorization", a);
         }
         let resp = req.send(body).map_err(|e| self.network(e))?;
-        Ok(self.read(resp)?.1)
+        let limit = match service {
+            Service::UploadPack => crate::pack::MAX_PACK as u64,
+            Service::ReceivePack => MAX_REPLY,
+        };
+        Ok(self.read(resp, limit)?.1)
     }
 
+    /// Content type and body of `resp`, at most `limit` bytes.
     fn read(
         &self,
         mut resp: ureq::http::Response<ureq::Body>,
+        limit: u64,
     ) -> Result<(String, Vec<u8>), VcsError> {
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
@@ -113,13 +135,14 @@ impl HttpRemote {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE)
-            .read_to_vec()
-            .map_err(|e| self.network(e))?;
         if !(200..300).contains(&status) {
+            use std::io::Read;
+            let mut body = Vec::new();
+            let _ = resp
+                .body_mut()
+                .as_reader()
+                .take(MAX_ERROR_PAGE)
+                .read_to_end(&mut body);
             let text = String::from_utf8_lossy(&body);
             let text: String = text.chars().take(200).collect();
             return Err(VcsError::Network(format!(
@@ -128,6 +151,19 @@ impl HttpRemote {
                 text.trim()
             )));
         }
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => VcsError::Network(format!(
+                    "{}: the answer is larger than {} MiB, the most a workspace may have",
+                    self.url,
+                    limit >> 20
+                )),
+                e => self.network(e),
+            })?;
         Ok((ctype, body))
     }
 
@@ -158,6 +194,17 @@ pub(crate) fn agent(url: &str) -> Result<ureq::Agent, VcsError> {
         return Err(VcsError::Invalid(format!("not an http(s) URL: {url}")));
     }
     Ok(config.build().new_agent())
+}
+
+/// Whether `url` (without user info) names this computer.
+fn is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+        authority
+            .strip_prefix(host)
+            .is_some_and(|port| port.is_empty() || port.starts_with(':'))
+    })
 }
 
 /// `url` without `user:password@`, and those credentials if present.
@@ -279,6 +326,44 @@ mod tests {
         ] {
             assert_eq!(base64(i.as_bytes()), o);
         }
+    }
+
+    #[test]
+    fn credentials_go_over_plain_http_only_to_this_computer() {
+        let creds = Credentials {
+            username: "bob".into(),
+            token: "s3cret".into(),
+        };
+        for ok in [
+            "https://example.com/x.git",
+            "http://localhost/x.git",
+            "http://localhost:3000/x.git",
+            "http://127.0.0.1:3000/x.git",
+            "http://[::1]:3000/x.git",
+        ] {
+            assert!(HttpRemote::new(ok, Some(&creds)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://example.com/x.git",
+            "http://192.168.1.5:3000/x.git",
+            "http://localhost.example.com/x.git",
+            "http://127.0.0.1.example.com/x.git",
+            "http://localhost:3000@example.com/x.git",
+            "http://example.com?localhost",
+        ] {
+            let e = HttpRemote::new(bad, Some(&creds))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains("not encrypted") && !e.contains("s3cret"), "{e}");
+        }
+        // Credentials in the URL follow the same rule; without credentials plain http works.
+        let e = HttpRemote::new("http://bob:s3cret@example.com/x.git", None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("not encrypted") && !e.contains("s3cret"), "{e}");
+        assert!(HttpRemote::new("http://example.com/x.git", None).is_ok());
     }
 
     #[test]

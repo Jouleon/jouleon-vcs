@@ -6,7 +6,10 @@ library in an ordinary Git repository, synced between devices and shared with a 
 - **Workspace:** `jouleon-workspace.json`, `projects/<slug>.jouleon`, `library/parts/<id>.json`
   (layout and file formats in `jouleon-io`'s `workspace` module). Results are never committed.
 - **Sync:** commit, fetch, pull, push against any Git host over https (smart HTTP) or a local
-  bare repository. No Jouleon server.
+  bare repository. No Jouleon server. Credentials are sent over https only (plain http only to
+  `localhost`, `127.0.0.1` and `[::1]`); plain http without credentials works.
+- **Checked input:** a commit with file names that lead out of the workspace or into `.git` is
+  refused before a file is written. A received pack and each object in it may have 128 MiB.
 - **Merge by meaning:** project, library and manifest files merge value by value
   (`jouleon_io::workspace::merge_file`); only the same value changed differently on two sides is
   a conflict, which the user resolves (mine, theirs, or both as copies). An unresolved merge

@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "jouleon-vcs"
-version = "3.1.2"
+version = "3.1.3"
 dependencies = [
  "gix",
  "gix-pack",

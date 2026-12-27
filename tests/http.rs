@@ -224,3 +224,32 @@ fn fetches_from_github_over_https() {
     assert!(matches!(err, VcsError::NotAWorkspace(_)), "{err}");
     assert!(!dir.exists());
 }
+
+/// A server that never stops sending: the client gives up at its limit instead of filling the
+/// memory.
+#[test]
+fn an_endless_answer_is_cut_off() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x.git", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        while request.read_line(&mut line).unwrap() > 2 {
+            line.clear();
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nConnection: close\r\n\r\n",
+        );
+        let block = vec![b'0'; 1 << 20];
+        let mut sent = 0;
+        // 64 MiB is far more than the client takes.
+        while sent < 64 && stream.write_all(&block).is_ok() {
+            sent += 1;
+        }
+        sent
+    });
+    let err = Workspace::remote_tags(&url, None).unwrap_err();
+    assert!(err.to_string().contains("larger than 16 MiB"), "{err}");
+    assert!(server.join().unwrap() < 64);
+}
