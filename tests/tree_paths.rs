@@ -238,6 +238,24 @@ fn a_nested_git_folder_is_not_committed() {
     );
 }
 
+/// Versions up to 3.1.2 committed the files of a nested `.git`. The next commit on a device that
+/// has the branch removes them, and the branch can be cloned again.
+#[test]
+fn a_branch_with_a_nested_git_folder_can_be_repaired() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (remote, mut ws) = remote_and_clone(tmp.path());
+    write(&ws, "tools/.git/config", "[core]\n");
+    let own = ws.root().join(".git").to_string_lossy().into_owned();
+    add_commit(&own, "main", &["tools", ".git", "config"]);
+    ws.push(None).unwrap();
+    assert!(Workspace::clone_from(&remote, &tmp.path().join("b"), None).is_err());
+
+    ws.commit_all("Repair", &ada()).unwrap().unwrap();
+    ws.push(None).unwrap();
+    Workspace::clone_from(&remote, &tmp.path().join("c"), None).unwrap();
+    assert!(ws.root().join("tools/.git/config").is_file());
+}
+
 #[cfg(unix)]
 #[test]
 fn files_are_not_written_through_a_linked_folder() {
