@@ -134,52 +134,156 @@ pub(crate) fn upload_request(
     out
 }
 
-/// The pack bytes of an upload-pack response (after `NAK`/`ACK`, de-multiplexed when the
-/// server uses side-band).
-pub(crate) fn upload_response_pack(body: &[u8]) -> Result<Vec<u8>, VcsError> {
-    let mut r = Reader::new(body);
-    // ACK/NAK lines until the pack starts.
-    loop {
-        let rest = r.rest();
-        if rest.starts_with(b"PACK") {
-            return Ok(rest.to_vec());
+/// The pack in an upload-pack response (after `NAK`/`ACK`, de-multiplexed when the server uses
+/// side-band), read while it arrives.
+#[cfg(feature = "https")]
+pub(crate) struct PackReader<R> {
+    from: R,
+    state: PackState,
+    /// Why reading failed; the [`std::io::Error`] only says that it did.
+    pub error: Option<VcsError>,
+}
+
+#[cfg(feature = "https")]
+enum PackState {
+    /// Before the pack.
+    Start,
+    /// The pack follows as it is; first these bytes that were read ahead.
+    Raw(std::io::Cursor<[u8; 4]>),
+    /// Side-band packets; the rest of the current one.
+    Bands(std::io::Cursor<Vec<u8>>),
+    End,
+}
+
+#[cfg(feature = "https")]
+impl<R: std::io::Read> PackReader<R> {
+    pub fn new(from: R) -> Self {
+        PackReader {
+            from,
+            state: PackState::Start,
+            error: None,
         }
-        match r.next_packet()? {
-            None => return Ok(Vec::new()),
-            Some(Packet::Flush) => continue,
-            Some(Packet::Data(d)) => {
-                if d.starts_with(b"NAK") || d.starts_with(b"ACK ") {
+    }
+
+    /// The next packet of the response; `None` at its end.
+    fn packet(&mut self) -> Result<Option<PackPacket>, VcsError> {
+        use std::io::Read;
+        let mut head = Vec::new();
+        self.from.by_ref().take(4).read_to_end(&mut head)?;
+        if head.is_empty() {
+            return Ok(None);
+        }
+        let bad = || VcsError::Protocol("damaged packet in the fetch response".into());
+        let head: [u8; 4] = head.try_into().map_err(|_| bad())?;
+        if &head == b"PACK" {
+            return Ok(Some(PackPacket::Raw(head)));
+        }
+        let len = std::str::from_utf8(&head)
+            .ok()
+            .and_then(|h| usize::from_str_radix(h, 16).ok())
+            .ok_or_else(bad)?;
+        match len {
+            0 => Ok(Some(PackPacket::Flush)),
+            1..=3 => Err(bad()),
+            _ => {
+                let mut data = vec![0; len - 4]; // at most 64 KiB
+                self.from.read_exact(&mut data)?;
+                Ok(Some(PackPacket::Data(data)))
+            }
+        }
+    }
+
+    fn fail(&mut self, e: VcsError) -> std::io::Error {
+        self.state = PackState::End;
+        let message = e.to_string();
+        self.error = Some(e);
+        std::io::Error::other(message)
+    }
+
+    /// The state after the current packet.
+    fn next(&mut self) -> Result<PackState, VcsError> {
+        let mut started = matches!(self.state, PackState::Bands(_));
+        loop {
+            let data = match self.packet()? {
+                None => return Ok(PackState::End),
+                Some(PackPacket::Flush) if started => return Ok(PackState::End),
+                Some(PackPacket::Flush) => continue,
+                Some(PackPacket::Raw(head)) if !started => {
+                    return Ok(PackState::Raw(std::io::Cursor::new(head)))
+                }
+                Some(PackPacket::Raw(_)) => {
+                    return Err(VcsError::Protocol(
+                        "unexpected data in the fetch response".into(),
+                    ))
+                }
+                Some(PackPacket::Data(d)) => d,
+            };
+            if !started {
+                if data.starts_with(b"NAK") || data.starts_with(b"ACK ") {
                     continue;
                 }
-                if d.starts_with(b"ERR ") {
-                    return Err(VcsError::Protocol(String::from_utf8_lossy(&d[4..]).into()));
-                }
-                // Side-band packet: first byte is the band.
-                let mut pack = Vec::new();
-                let mut packet = Some(d);
-                loop {
-                    if let Some(d) = packet {
-                        match d.first() {
-                            Some(1) => pack.extend_from_slice(&d[1..]),
-                            Some(2) => {}
-                            Some(3) => {
-                                return Err(VcsError::Protocol(
-                                    String::from_utf8_lossy(&d[1..]).trim().to_string(),
-                                ))
-                            }
-                            _ => {
-                                return Err(VcsError::Protocol(
-                                    "unexpected data in the fetch response".into(),
-                                ))
-                            }
-                        }
-                    }
-                    packet = match r.next_packet()? {
-                        Some(Packet::Data(d)) => Some(d),
-                        Some(Packet::Flush) | None => return Ok(pack),
-                    };
+                if let Some(e) = data.strip_prefix(b"ERR ") {
+                    return Err(VcsError::Protocol(String::from_utf8_lossy(e).into()));
                 }
             }
+            // Side-band packet: first byte is the band.
+            match data.first() {
+                Some(1) => {
+                    let mut c = std::io::Cursor::new(data);
+                    c.set_position(1);
+                    return Ok(PackState::Bands(c));
+                }
+                Some(2) => started = true, // progress
+                Some(3) => {
+                    return Err(VcsError::Protocol(
+                        String::from_utf8_lossy(&data[1..]).trim().to_string(),
+                    ))
+                }
+                _ => {
+                    return Err(VcsError::Protocol(
+                        "unexpected data in the fetch response".into(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "https")]
+enum PackPacket {
+    Raw([u8; 4]),
+    Flush,
+    Data(Vec<u8>),
+}
+
+#[cfg(feature = "https")]
+impl<R: std::io::Read> std::io::Read for PackReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = match &mut self.state {
+                PackState::Start => 0,
+                PackState::Raw(head) => match head.read(buf)? {
+                    0 => {
+                        return match self.from.read(buf) {
+                            Ok(n) => Ok(n),
+                            Err(e) => Err(self.fail(e.into())),
+                        }
+                    }
+                    n => n,
+                },
+                PackState::Bands(rest) => rest.read(buf)?,
+                PackState::End => return Ok(0),
+            };
+            if n > 0 {
+                return Ok(n);
+            }
+            self.state = match self.next() {
+                Ok(s) => s,
+                Err(e) => return Err(self.fail(e)),
+            };
         }
     }
 }
@@ -342,14 +446,37 @@ mod tests {
         assert_eq!(parse_report_status(&wrapped, true).unwrap(), plain);
     }
 
+    #[cfg(feature = "https")]
     #[test]
     fn fetch_response_without_and_with_side_band() {
         let mut raw = pkt(&[b"NAK\n"]);
         raw.extend_from_slice(b"PACKdata");
-        assert_eq!(upload_response_pack(&raw).unwrap(), b"PACKdata");
+        assert_eq!(pack_of(&raw).unwrap(), b"PACKdata");
         let banded = pkt(&[b"NAK\n", b"\x02progress", b"\x01PACK", b"\x01data", b""]);
-        assert_eq!(upload_response_pack(&banded).unwrap(), b"PACKdata");
-        let err = pkt(&[b"NAK\n", b"\x03boom\n"]);
-        assert!(upload_response_pack(&err).is_err());
+        assert_eq!(pack_of(&banded).unwrap(), b"PACKdata");
+        assert_eq!(pack_of(&pkt(&[b"NAK\n"])).unwrap(), b"");
+        assert_eq!(pack_of(b"").unwrap(), b"");
+        for (lines, message) in [
+            (&[&b"NAK\n"[..], b"\x03boom\n"][..], "boom"),
+            (&[b"NAK\n", b"\x01PACK", b"\x03boom\n"], "boom"),
+            (&[b"ERR no such ref"], "no such ref"),
+            (&[b"NAK\n", b"\x07?"], "unexpected data"),
+        ] {
+            let e = pack_of(&pkt(lines)).unwrap_err();
+            assert!(e.to_string().contains(message), "{e}");
+        }
+        for cut in [&b"00"[..], b"zzzz", b"0002", b"0009ab"] {
+            assert!(pack_of(cut).is_err(), "{cut:?}");
+        }
+    }
+
+    #[cfg(feature = "https")]
+    fn pack_of(body: &[u8]) -> Result<Vec<u8>, VcsError> {
+        use std::io::Read;
+        let mut r = PackReader::new(body);
+        let mut out = Vec::new();
+        let done = r.read_to_end(&mut out);
+        assert_eq!(done.is_err(), r.error.is_some());
+        r.error.map_or(Ok(out), Err)
     }
 }

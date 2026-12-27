@@ -121,22 +121,22 @@ impl Remote {
         if wants.is_empty() {
             return Ok(());
         }
-        let data = match self {
+        let _ = adv;
+        match self {
             Remote::Local(path) => {
                 let r = Self::open_local(path)?;
                 let objs = pack::objects_to_send(&r, &wants, haves)?;
-                pack::write_pack(&r, &objs)?
+                let data = pack::write_pack(&r, &objs)?;
+                pack::import_pack(local, &data[..], Some(pack::MAX_OBJECT))
             }
             #[cfg(feature = "https")]
             Remote::Http(h) => {
                 let req = protocol::upload_request(adv, &wants, haves);
-                let resp = h.rpc(crate::http::Service::UploadPack, &req)?;
-                protocol::upload_response_pack(&resp)?
+                h.fetch(&req, |data| {
+                    pack::import_pack(local, data, Some(pack::MAX_OBJECT))
+                })
             }
-        };
-        let _ = adv;
-        pack::import_pack(local, &data)?;
-        Ok(())
+        }
     }
 
     /// Pushes `commands` with the objects from `local` the remote lacks. Returns per reference
@@ -165,7 +165,8 @@ impl Remote {
                         path.display()
                     )));
                 }
-                pack::import_pack(&r, &data)?;
+                // Own objects: also those of a history from before the limit.
+                pack::import_pack(&r, &data[..], None)?;
                 let mut out = Vec::new();
                 for c in commands {
                     let current = git::ref_target(&r, &c.name)?;
@@ -206,7 +207,7 @@ impl Remote {
             #[cfg(feature = "https")]
             Remote::Http(h) => {
                 let req = protocol::receive_request(adv, commands, &data);
-                let resp = h.rpc(crate::http::Service::ReceivePack, &req)?;
+                let resp = h.push(&req)?;
                 protocol::parse_report_status(&resp, adv.has_cap("side-band-64k"))
             }
         }

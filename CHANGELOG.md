@@ -4,6 +4,33 @@ All notable changes to `jouleon-vcs` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.3] - 2026-12-27
+
+### Security
+
+- Clone, pull, merge, branch switch and restore check the file names of a commit before the first
+  file is written, and refuse names that are not plain file names inside the workspace. Files are
+  not written through linked folders. Update recommended for everyone who syncs with a remote that
+  other people can write to.
+- Credentials are no longer sent over plain `http://`, except to this computer (`localhost`,
+  `127.0.0.1`, `[::1]`). Use an `https://` address for a server on the network.
+- Signing in (device flow) needs an `https://` address too, and requests to this computer do not go
+  through a proxy.
+- What a remote sends is limited: 100 MiB for one object, 16 MiB for the reference list, 300 000
+  files and folders and 128 levels of folders for one commit. A pack of up to 1 GiB goes to the disk
+  while it arrives and no longer into memory.
+
+### Changed
+
+- `Workspace::restore` returns an error for a path that neither the revision nor the current
+  commit has. Before, it removed such a file from the disk.
+- A `.git` folder below the workspace root is never part of a commit. Earlier versions committed its
+  files; such a commit can no longer be cloned or pulled. To repair the branch, commit and push once
+  with this version on a device that has the workspace: this removes the files from the branch.
+- `Workspace::commit_all` refuses a new or changed file over 100 MiB, which other devices could not
+  fetch.
+- Pin jouleon-io 5.1.1 and jouleon-library 3.4.2.
+
 ## [3.1.2] - 2026-12-26
 
 ### Changed

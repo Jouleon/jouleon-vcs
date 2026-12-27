@@ -34,6 +34,7 @@ mod git;
 pub mod http;
 mod merge;
 mod pack;
+mod path_check;
 pub mod pktline;
 mod protocol;
 mod remote;

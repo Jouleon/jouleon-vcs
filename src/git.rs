@@ -104,30 +104,68 @@ pub(crate) fn write_tag(
     write(repo, Kind::Tag, s.as_bytes())
 }
 
-/// Flattens the tree `tree` to its files (blobs, links and submodule entries; no trees).
-pub(crate) fn files(repo: &gix::Repository, tree: ObjectId) -> Result<Files, VcsError> {
-    let mut out = Files::new();
-    walk_tree(repo, tree, "", &mut out)?;
-    Ok(out)
+/// Most entries (files and folders, with repetitions) of one commit's tree.
+const MAX_ENTRIES: usize = 300_000;
+/// Deepest nesting of folders. Below the longest path of every supported system.
+const MAX_DEPTH: usize = 128;
+/// Most bytes of all paths of one commit's tree together (32 MiB).
+const MAX_PATH_BYTES: usize = 32 << 20;
+
+/// Counts the entries of a tree and refuses one that is too large. A few KiB of trees that
+/// name each other many times would otherwise unfold to any number of paths.
+#[derive(Default)]
+struct TreeSize {
+    entries: usize,
+    path_bytes: usize,
 }
 
-fn walk_tree(
-    repo: &gix::Repository,
-    tree: ObjectId,
-    prefix: &str,
-    out: &mut Files,
-) -> Result<(), VcsError> {
-    let (_, data) = read(repo, tree)?;
-    let t = gix::objs::TreeRef::from_bytes(&data, repo.object_hash()).git()?;
-    for e in t.entries {
-        let path = format!("{prefix}{}", e.filename);
-        if e.mode.is_tree() {
-            walk_tree(repo, e.oid.to_owned(), &format!("{path}/"), out)?;
-        } else {
-            out.insert(path, (e.oid.to_owned(), e.mode));
+impl TreeSize {
+    fn add(&mut self, path: &str) -> Result<(), VcsError> {
+        self.entries += 1;
+        self.path_bytes += path.len();
+        if self.entries > MAX_ENTRIES || self.path_bytes > MAX_PATH_BYTES {
+            return Err(VcsError::Invalid(format!(
+                "too many files for a workspace: at most {MAX_ENTRIES} files and folders"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn too_deep() -> VcsError {
+    VcsError::Invalid(format!(
+        "folders are nested too deeply for a workspace: at most {MAX_DEPTH} levels"
+    ))
+}
+
+/// Flattens the tree `tree` to its files (blobs, links and submodule entries; no trees).
+///
+/// # Errors
+///
+/// [`VcsError::Invalid`] for a tree with more than [`MAX_ENTRIES`] entries or [`MAX_DEPTH`]
+/// levels.
+pub(crate) fn files(repo: &gix::Repository, tree: ObjectId) -> Result<Files, VcsError> {
+    let mut out = Files::new();
+    let mut size = TreeSize::default();
+    let mut stack = vec![(tree, String::new(), 0)];
+    while let Some((tree, prefix, depth)) = stack.pop() {
+        let (_, data) = read(repo, tree)?;
+        let t = gix::objs::TreeRef::from_bytes(&data, repo.object_hash()).git()?;
+        for e in t.entries {
+            let mut path = format!("{prefix}{}", e.filename);
+            size.add(&path)?;
+            if e.mode.is_tree() {
+                if depth == MAX_DEPTH {
+                    return Err(too_deep());
+                }
+                path.push('/');
+                stack.push((e.oid.to_owned(), path, depth + 1));
+            } else {
+                out.insert(path, (e.oid.to_owned(), e.mode));
+            }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Every tree id of `tree` (itself and its subtrees) and every entry id below it.
@@ -136,22 +174,32 @@ pub(crate) fn tree_closure(
     tree: ObjectId,
     out: &mut std::collections::HashSet<ObjectId>,
 ) -> Result<(), VcsError> {
-    if !out.insert(tree) {
-        return Ok(());
-    }
-    let (_, data) = read(repo, tree)?;
-    let t = gix::objs::TreeRef::from_bytes(&data, repo.object_hash()).git()?;
-    for e in t.entries {
-        if e.mode.is_tree() {
-            tree_closure(repo, e.oid.to_owned(), out)?;
-        } else if e.mode.kind() != EntryKind::Commit {
-            out.insert(e.oid.to_owned());
+    let mut stack = vec![tree];
+    while let Some(tree) = stack.pop() {
+        if !out.insert(tree) {
+            continue;
+        }
+        let (_, data) = read(repo, tree)?;
+        let t = gix::objs::TreeRef::from_bytes(&data, repo.object_hash()).git()?;
+        for e in t.entries {
+            if e.mode.is_tree() {
+                // Known trees are left out here already, so that the stack stays small.
+                if !out.contains(e.oid) {
+                    stack.push(e.oid.to_owned());
+                }
+            } else if e.mode.kind() != EntryKind::Commit {
+                out.insert(e.oid.to_owned());
+            }
         }
     }
     Ok(())
 }
 
 /// Builds and writes the trees for `files` and returns the root tree id.
+///
+/// # Errors
+///
+/// [`VcsError::Invalid`] for more files or folders than [`files`] reads back.
 pub(crate) fn write_files(repo: &gix::Repository, files: &Files) -> Result<ObjectId, VcsError> {
     #[derive(Default)]
     struct Dir {
@@ -159,11 +207,21 @@ pub(crate) fn write_files(repo: &gix::Repository, files: &Files) -> Result<Objec
         dirs: BTreeMap<String, Dir>,
     }
     let mut root = Dir::default();
+    let mut size = TreeSize::default();
     for (path, entry) in files {
+        size.add(path)?;
         let mut parts: Vec<&str> = path.split('/').collect();
         let name = parts.pop().unwrap_or_default().to_string();
+        if parts.len() > MAX_DEPTH {
+            return Err(too_deep());
+        }
         let mut d = &mut root;
+        let mut end = 0;
         for p in parts {
+            end += p.len() + 1;
+            if !d.dirs.contains_key(p) {
+                size.add(&path[..end - 1])?;
+            }
             d = d.dirs.entry(p.to_string()).or_default();
         }
         d.files.insert(name, *entry);
@@ -353,5 +411,79 @@ pub(crate) fn merge_base(
                 Ok(None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(repo: &gix::Repository, entries: &[(String, ObjectId)]) -> ObjectId {
+        let mut data = Vec::new();
+        for (name, id) in entries {
+            data.extend_from_slice(format!("40000 {name}\0").as_bytes());
+            data.extend_from_slice(id.as_bytes());
+        }
+        write(repo, Kind::Tree, &data).unwrap()
+    }
+
+    /// Four small trees that name each other 100 times stand for 10⁸ folders.
+    #[test]
+    fn a_tree_that_unfolds_without_end_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = init(tmp.path()).unwrap();
+        let mut id = tree(&repo, &[]);
+        for _ in 0..4 {
+            let entries: Vec<_> = (0..100).map(|k| (format!("d{k:02}"), id)).collect();
+            id = tree(&repo, &entries);
+        }
+        let e = files(&repo, id).unwrap_err();
+        assert!(e.to_string().contains("too many files"), "{e}");
+        let mut closure = std::collections::HashSet::new();
+        tree_closure(&repo, id, &mut closure).unwrap();
+        assert_eq!(closure.len(), 5);
+    }
+
+    /// Nesting that would overflow the stack of a recursive walk.
+    #[test]
+    fn a_tree_that_is_nested_too_deeply_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = init(tmp.path()).unwrap();
+        let mut id = tree(&repo, &[]);
+        for _ in 0..5000 {
+            id = tree(&repo, &[("d".into(), id)]);
+        }
+        let e = files(&repo, id).unwrap_err();
+        assert!(e.to_string().contains("nested too deeply"), "{e}");
+        let mut closure = std::collections::HashSet::new();
+        tree_closure(&repo, id, &mut closure).unwrap();
+        assert_eq!(closure.len(), 5001);
+    }
+
+    /// What `write_files` accepts, `files` reads back; both have the same depth limit.
+    #[test]
+    fn the_deepest_tree_that_is_written_can_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = init(tmp.path()).unwrap();
+        let blob = write(&repo, Kind::Blob, b"x").unwrap();
+        let at = |depth: usize| {
+            let path = format!("{}x", "d/".repeat(depth));
+            Files::from([(path, (blob, EntryKind::Blob.into()))])
+        };
+        let deepest = at(MAX_DEPTH);
+        let id = write_files(&repo, &deepest).unwrap();
+        assert_eq!(files(&repo, id).unwrap(), deepest);
+        assert!(write_files(&repo, &at(MAX_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn the_size_of_a_tree_has_a_limit() {
+        let mut size = TreeSize::default();
+        for _ in 0..MAX_ENTRIES {
+            size.add("x").unwrap();
+        }
+        assert!(size.add("x").is_err());
+        let mut size = TreeSize::default();
+        assert!(size.add(&"x".repeat(MAX_PATH_BYTES + 1)).is_err());
     }
 }
