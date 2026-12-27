@@ -14,14 +14,21 @@ All notable changes to `jouleon-vcs` are listed here. The format follows
   other people can write to.
 - Credentials are no longer sent over plain `http://`, except to this computer (`localhost`,
   `127.0.0.1`, `[::1]`). Use an `https://` address for a server on the network.
-- Answers of a remote are limited: 128 MiB for a pack and for each object in it, 16 MiB for the
-  reference list (before: 1 GiB for each answer).
+- Signing in (device flow) needs an `https://` address too, and requests to this computer do not go
+  through a proxy.
+- What a remote sends is limited: 100 MiB for one object, 16 MiB for the reference list, 300 000
+  files and folders and 128 levels of folders for one commit. A pack of up to 1 GiB goes to the disk
+  while it arrives and no longer into memory.
 
 ### Changed
 
 - `Workspace::restore` returns an error for a path that neither the revision nor the current
   commit has. Before, it removed such a file from the disk.
-- A `.git` folder below the workspace root is never part of a commit.
+- A `.git` folder below the workspace root is never part of a commit. Earlier versions committed its
+  files; such a commit can no longer be cloned or pulled. To repair the branch, commit and push once
+  with this version on a device that has the workspace: this removes the files from the branch.
+- `Workspace::commit_all` refuses a new or changed file over 100 MiB, which other devices could not
+  fetch.
 
 ## [3.1.2] - 2026-12-26
 

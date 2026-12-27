@@ -517,3 +517,19 @@ fn network_folder_remote_files_at_a_tag_and_discard() {
     );
     assert!(a.discard_changes(None).unwrap().is_empty());
 }
+
+/// A file that no other device could fetch is refused before it is in the history.
+#[test]
+fn a_file_over_the_limit_is_not_committed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = Workspace::init(&tmp.path().join("ws"), "W", &ada()).unwrap();
+    let head = ws.status().unwrap().head;
+    let path = ws.root().join("big.bin");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len((100 << 20) + 1).unwrap();
+    let err = ws.commit_all("Big", &ada()).unwrap_err().to_string();
+    assert!(err.contains("big.bin is larger than 100 MiB"), "{err}");
+    file.set_len(1000).unwrap();
+    assert_eq!(ws.status().unwrap().head, head);
+    ws.commit_all("Small", &ada()).unwrap().unwrap();
+}

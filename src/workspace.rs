@@ -3,6 +3,7 @@
 use crate::error::GitResult;
 use crate::git::{self, Files};
 use crate::merge::{merge_trees, ConflictFile, Resolutions, TreeMerge};
+use crate::pack::MAX_OBJECT;
 use crate::path_check;
 use crate::protocol::Command;
 use crate::remote::{display_url, Credentials, Remote};
@@ -575,6 +576,11 @@ impl Workspace {
     /// Commits every change of the working tree (new, changed and removed files, except
     /// ignored ones) on the current branch. Returns the new commit id, `None` if nothing
     /// changed.
+    ///
+    /// # Errors
+    ///
+    /// [`VcsError::Invalid`] for a new or changed file over 100 MiB, more than 300 000 files and
+    /// folders, or folders nested more than 128 deep: other devices could not fetch them.
     pub fn commit_all(
         &self,
         message: &str,
@@ -585,6 +591,15 @@ impl Workspace {
         let work = self.worktree_files(&head_files)?;
         if head.is_some() && Self::compare(&head_files, &work).is_empty() {
             return Ok(None);
+        }
+        for (path, entry) in &work {
+            let new = head_files.get(path).map(|e| e.0) != Some(entry.0);
+            if new && std::fs::metadata(self.root.join(path))?.len() > MAX_OBJECT as u64 {
+                return Err(VcsError::Invalid(format!(
+                    "{path} is larger than {} MiB, the most a file of a workspace may have",
+                    MAX_OBJECT >> 20
+                )));
+            }
         }
         let tree = git::write_files(&self.repo, &work)?;
         let parents: Vec<ObjectId> = head.into_iter().collect();

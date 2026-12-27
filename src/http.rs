@@ -7,6 +7,7 @@
 //! Honours `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`. Credentials go as HTTP basic
 //! authentication and never into URLs, logs or error messages.
 
+use crate::pack::MAX_PACK;
 use crate::protocol::{self, Advertisement};
 use crate::{Credentials, VcsError};
 use std::sync::Arc;
@@ -84,7 +85,7 @@ impl HttpRemote {
             req = req.header("Authorization", a);
         }
         let resp = req.call().map_err(|e| self.network(e))?;
-        let (ctype, body) = self.read(resp, MAX_REPLY)?;
+        let (ctype, body) = self.read(resp)?;
         let want = format!("application/x-{}-advertisement", service.name());
         if !ctype.starts_with(&want) {
             return Err(VcsError::Protocol(format!(
@@ -95,8 +96,37 @@ impl HttpRemote {
         protocol::parse_advertisement(&body, true)
     }
 
-    /// Posts `body` to the service and returns the response body.
-    pub fn rpc(&self, service: Service, body: &[u8]) -> Result<Vec<u8>, VcsError> {
+    /// Fetch: posts the request `body` and hands the pack of the answer to `import` while it
+    /// arrives.
+    pub fn fetch(
+        &self,
+        body: &[u8],
+        import: impl FnOnce(&mut dyn std::io::Read) -> Result<(), VcsError>,
+    ) -> Result<(), VcsError> {
+        let resp = self.check(self.post(Service::UploadPack, body)?)?;
+        let body = resp.into_body().into_with_config().limit(MAX_PACK).reader();
+        let mut pack = protocol::PackReader::new(body);
+        let done = import(&mut pack);
+        match pack.error {
+            Some(e) => Err(match e {
+                VcsError::Io(e) => self.read_error(ureq::Error::from(e), MAX_PACK),
+                e => e,
+            }),
+            None => done,
+        }
+    }
+
+    /// Push: posts `body` and returns the report.
+    pub fn push(&self, body: &[u8]) -> Result<Vec<u8>, VcsError> {
+        let resp = self.post(Service::ReceivePack, body)?;
+        Ok(self.read(resp)?.1)
+    }
+
+    fn post(
+        &self,
+        service: Service,
+        body: &[u8],
+    ) -> Result<ureq::http::Response<ureq::Body>, VcsError> {
         let url = format!("{}/{}", self.url, service.name());
         let mut req = self
             .agent
@@ -109,32 +139,20 @@ impl HttpRemote {
         if let Some(a) = &self.auth {
             req = req.header("Authorization", a);
         }
-        let resp = req.send(body).map_err(|e| self.network(e))?;
-        let limit = match service {
-            Service::UploadPack => crate::pack::MAX_PACK as u64,
-            Service::ReceivePack => MAX_REPLY,
-        };
-        Ok(self.read(resp, limit)?.1)
+        req.send(body).map_err(|e| self.network(e))
     }
 
-    /// Content type and body of `resp`, at most `limit` bytes.
-    fn read(
+    /// `resp` if its status says success, else the error it stands for.
+    fn check(
         &self,
         mut resp: ureq::http::Response<ureq::Body>,
-        limit: u64,
-    ) -> Result<(String, Vec<u8>), VcsError> {
+    ) -> Result<ureq::http::Response<ureq::Body>, VcsError> {
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
             return Err(VcsError::AuthRequired {
                 url: self.url.clone(),
             });
         }
-        let ctype = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
         if !(200..300).contains(&status) {
             use std::io::Read;
             let mut body = Vec::new();
@@ -151,20 +169,36 @@ impl HttpRemote {
                 text.trim()
             )));
         }
+        Ok(resp)
+    }
+
+    /// Content type and body of `resp`, at most [`MAX_REPLY`] bytes.
+    fn read(&self, resp: ureq::http::Response<ureq::Body>) -> Result<(String, Vec<u8>), VcsError> {
+        let mut resp = self.check(resp)?;
+        let ctype = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         let body = resp
             .body_mut()
             .with_config()
-            .limit(limit)
+            .limit(MAX_REPLY)
             .read_to_vec()
-            .map_err(|e| match e {
-                ureq::Error::BodyExceedsLimit(_) => VcsError::Network(format!(
-                    "{}: the answer is larger than {} MiB, the most a workspace may have",
-                    self.url,
-                    limit >> 20
-                )),
-                e => self.network(e),
-            })?;
+            .map_err(|e| self.read_error(e, MAX_REPLY))?;
         Ok((ctype, body))
+    }
+
+    fn read_error(&self, e: ureq::Error, limit: u64) -> VcsError {
+        match e {
+            ureq::Error::BodyExceedsLimit(_) => VcsError::Network(format!(
+                "{}: the answer is larger than {} MiB, the most a workspace may have",
+                self.url,
+                limit >> 20
+            )),
+            e => self.network(e),
+        }
     }
 
     fn network(&self, e: ureq::Error) -> VcsError {
