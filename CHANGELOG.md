@@ -4,6 +4,12 @@ All notable changes to `jouleon-vcs` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.4] - 2026-12-27
+
+### Changed
+
+- Pin jouleon-core 3.8.0, jouleon-library 3.5.0 and jouleon-io 6.0.0 (project format 16).
+
 ## [3.1.3] - 2026-12-27
 
 ### Security
