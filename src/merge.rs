@@ -188,6 +188,14 @@ fn apply_choice(
             }
         }
         FileChoice::Both => {
+            let submodule = |e: &&(gix::ObjectId, gix::objs::tree::EntryMode)| {
+                e.1.kind() == gix::objs::tree::EntryKind::Commit
+            };
+            if o.is_some() && t.filter(submodule).is_some() {
+                return Err(VcsError::Invalid(format!(
+                    "{path} is a submodule and cannot be kept twice; choose one side"
+                )));
+            }
             if let Some(e) = o {
                 out.insert(path.to_string(), *e);
             }

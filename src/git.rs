@@ -199,7 +199,8 @@ pub(crate) fn tree_closure(
 ///
 /// # Errors
 ///
-/// [`VcsError::Invalid`] for more files or folders than [`files`] reads back.
+/// [`VcsError::Invalid`] for more files or folders than [`files`] reads back, and for a name
+/// that is a file and a folder at once (each side of a merge can add one of them).
 pub(crate) fn write_files(repo: &gix::Repository, files: &Files) -> Result<ObjectId, VcsError> {
     #[derive(Default)]
     struct Dir {
@@ -227,6 +228,11 @@ pub(crate) fn write_files(repo: &gix::Repository, files: &Files) -> Result<Objec
         d.files.insert(name, *entry);
     }
     fn write_dir(repo: &gix::Repository, d: &Dir) -> Result<ObjectId, VcsError> {
+        if let Some(name) = d.files.keys().find(|n| d.dirs.contains_key(*n)) {
+            return Err(VcsError::Invalid(format!(
+                "{name:?} is a file on one side and a folder on the other; rename one of them"
+            )));
+        }
         // Git sorts entries by name, comparing a directory as if its name ended in '/'.
         let mut entries: Vec<(Vec<u8>, String, EntryMode, ObjectId)> = Vec::new();
         for (name, (id, mode)) in &d.files {

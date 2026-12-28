@@ -8,13 +8,13 @@ use crate::path_check;
 use crate::protocol::Command;
 use crate::remote::{display_url, Credentials, Remote};
 use crate::VcsError;
-use gix::objs::tree::EntryKind;
+use gix::objs::tree::{EntryKind, EntryMode};
 use gix::objs::Kind;
 use gix::ObjectId;
 use jouleon_io::workspace::{
     self as ws, FileChange, WorkspaceManifest, CACHE_DIR, GITATTRIBUTES, GITIGNORE, MANIFEST_FILE,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Name of the only remote a workspace uses.
@@ -218,6 +218,68 @@ fn check_ref_name(what: &str, name: &str) -> Result<(), VcsError> {
     }
 }
 
+/// Whether a tree entry is a submodule: it names a commit of another repository, not a file.
+fn is_submodule(mode: EntryMode) -> bool {
+    mode.kind() == EntryKind::Commit
+}
+
+/// Whether a tree entry is a symbolic link; its blob is the target.
+fn is_link(mode: EntryMode) -> bool {
+    mode.kind() == EntryKind::Link
+}
+
+/// Whether the folder `dir` is a repository of its own (a submodule, a linked working tree or a
+/// clone inside the workspace). Its files belong to that repository.
+fn is_repository(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    git.is_file() || git.join("HEAD").is_file()
+}
+
+/// `path` cannot be written because of `what`, which no commit has.
+fn in_the_way(path: &str, what: &str) -> VcsError {
+    VcsError::Invalid(format!(
+        "{path:?} cannot be written: {what:?} is in the way; move it or commit it first"
+    ))
+}
+
+/// Removes `dir` with the empty folders in it; a folder that holds a file stays.
+fn remove_empty_folders(dir: &Path) {
+    let mut folders = vec![dir.to_path_buf()];
+    let mut k = 0;
+    while k < folders.len() {
+        if let Ok(entries) = std::fs::read_dir(&folders[k]) {
+            let inner = entries.flatten();
+            folders.extend(
+                inner
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|e| e.path()),
+            );
+        }
+        k += 1;
+    }
+    for f in folders.iter().rev() {
+        let _ = std::fs::remove_dir(f);
+    }
+}
+
+/// `path` as the file systems of this platform tell names apart: Windows and macOS ignore case.
+fn name_key(path: &str) -> String {
+    if cfg!(any(windows, target_vendor = "apple")) {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+/// What to do with the content of the working tree when it is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blobs {
+    /// Only calculate the ids: nothing is written.
+    HashOnly,
+    /// Write new and changed files to the object database (for a commit).
+    Store,
+}
+
 impl Workspace {
     /// Creates a workspace in `root` (created if missing; must not already hold a Git
     /// repository): `git init` with branch `main`, the manifest named `name`, `.gitignore` and
@@ -328,7 +390,7 @@ impl Workspace {
             if let Some(id) = git::ref_id(&w.repo, &format!("refs/remotes/{REMOTE}/{short}"))? {
                 git::set_ref(&w.repo, &branch, id, None, "clone")?;
                 let files = git::files(&w.repo, git::commit(&w.repo, id)?.tree)?;
-                w.checkout(&Files::new(), &files)?;
+                w.checkout(&Files::new(), &files, |_| Ok(()))?;
             }
             Self::open(root)
         })();
@@ -410,8 +472,8 @@ impl Workspace {
     }
 
     /// The files of the working tree that Git would track: everything except `.git` (at any
-    /// depth), the results cache and paths ignored by `.gitignore`, plus tracked files that
-    /// exist.
+    /// depth), the results cache, links, folders that are a repository of their own and paths
+    /// ignored by `.gitignore`, plus tracked files that exist.
     fn worktree_paths(&self, tracked: &Files) -> Result<Vec<String>, VcsError> {
         let index = self.repo.index_or_empty().git()?;
         let mut excludes = self
@@ -441,7 +503,7 @@ impl Workspace {
                 let ft = entry.file_type()?;
                 let is_dir = ft.is_dir();
                 if !is_dir && !ft.is_file() {
-                    continue; // symlinks and special files are not part of a workspace
+                    continue; // links (see `worktree_files`) and special files
                 }
                 let mode = if is_dir {
                     gix::index::entry::Mode::DIR
@@ -453,11 +515,14 @@ impl Workspace {
                     .map(|p| p.is_excluded())
                     .unwrap_or(false);
                 if is_dir {
-                    if !excluded
-                        || tracked
-                            .keys()
-                            .any(|t| t.starts_with(&format!("{rel_path}/")))
-                    {
+                    if tracked.get(&rel_path).is_some_and(|e| is_submodule(e.1)) {
+                        continue;
+                    }
+                    let inside = format!("{rel_path}/");
+                    let has_tracked = || tracked.keys().any(|t| t.starts_with(&inside));
+                    // Versions up to 3.1.8 committed the files of such a repository; those stay.
+                    let skipped = excluded || is_repository(&self.root.join(&rel_path));
+                    if !skipped || has_tracked() {
                         stack.push(PathBuf::from(&rel_path));
                     }
                 } else if !excluded || tracked.contains_key(&rel_path) {
@@ -469,17 +534,50 @@ impl Workspace {
         Ok(out)
     }
 
-    /// The working tree as files with blob ids (blobs are written to the object database).
-    fn worktree_files(&self, tracked: &Files) -> Result<Files, VcsError> {
+    /// The working tree as files with blob ids.
+    ///
+    /// Links are not followed and submodules not entered. A tracked link that is still a link
+    /// and a tracked submodule (also one whose folder is missing: a clone does not fill it) keep
+    /// their entry, so that a commit does not remove them.
+    ///
+    /// # Errors
+    ///
+    /// With [`Blobs::Store`], [`VcsError::Invalid`] for a new or changed file over 100 MiB.
+    fn worktree_files(&self, tracked: &Files, blobs: Blobs) -> Result<Files, VcsError> {
         let mut out = Files::new();
         for path in self.worktree_paths(tracked)? {
             let data = std::fs::read(self.root.join(&path))?;
-            let id = git::write(&self.repo, Kind::Blob, &data)?;
-            let mode = tracked
-                .get(&path)
-                .map(|e| e.1)
-                .unwrap_or_else(|| EntryKind::Blob.into());
+            let id = gix::objs::compute_hash(self.repo.object_hash(), Kind::Blob, &data).git()?;
+            let known = tracked.get(&path);
+            let changed = known.map(|e| e.0) != Some(id);
+            if changed && blobs == Blobs::Store {
+                if data.len() > MAX_OBJECT {
+                    return Err(VcsError::Invalid(format!(
+                        "{path} is larger than {} MiB, the most a file of a workspace may have",
+                        MAX_OBJECT >> 20
+                    )));
+                }
+                git::write(&self.repo, Kind::Blob, &data)?;
+            }
+            let mode = match known {
+                // A link that is checked out as a file with its target as text stays a link; a
+                // file that took the place of a link or a submodule is a file.
+                Some(e) if !changed || !(is_link(e.1) || is_submodule(e.1)) => e.1,
+                _ => EntryKind::Blob.into(),
+            };
             out.insert(path, (id, mode));
+        }
+        for (path, entry) in tracked {
+            let kept = if is_submodule(entry.1) {
+                true
+            } else {
+                is_link(entry.1)
+                    && std::fs::symlink_metadata(self.root.join(path))
+                        .is_ok_and(|m| m.file_type().is_symlink())
+            };
+            if kept && !out.contains_key(path) {
+                out.insert(path.clone(), *entry);
+            }
         }
         Ok(out)
     }
@@ -511,10 +609,10 @@ impl Workspace {
         out
     }
 
-    /// Branch, head, remote, ahead/behind counts and uncommitted changes.
+    /// Branch, head, remote, ahead/behind counts and uncommitted changes. Writes nothing.
     pub fn status(&self) -> Result<Status, VcsError> {
         let head_files = self.head_files()?;
-        let work = self.worktree_files(&head_files)?;
+        let work = self.worktree_files(&head_files, Blobs::HashOnly)?;
         let branch = self.current_branch()?;
         let head = self.head_id()?;
         let upstream = match &branch {
@@ -574,7 +672,8 @@ impl Workspace {
     }
 
     /// Commits every change of the working tree (new, changed and removed files, except
-    /// ignored ones) on the current branch. Returns the new commit id, `None` if nothing
+    /// ignored ones) on the current branch. Submodules and links stay as they are; new links and
+    /// folders that are a repository of their own are left out. Returns the new commit id, `None` if nothing
     /// changed.
     ///
     /// # Errors
@@ -588,18 +687,9 @@ impl Workspace {
     ) -> Result<Option<String>, VcsError> {
         let head = self.head_id()?;
         let head_files = self.head_files()?;
-        let work = self.worktree_files(&head_files)?;
+        let work = self.worktree_files(&head_files, Blobs::Store)?;
         if head.is_some() && Self::compare(&head_files, &work).is_empty() {
             return Ok(None);
-        }
-        for (path, entry) in &work {
-            let new = head_files.get(path).map(|e| e.0) != Some(entry.0);
-            if new && std::fs::metadata(self.root.join(path))?.len() > MAX_OBJECT as u64 {
-                return Err(VcsError::Invalid(format!(
-                    "{path} is larger than {} MiB, the most a file of a workspace may have",
-                    MAX_OBJECT >> 20
-                )));
-            }
         }
         let tree = git::write_files(&self.repo, &work)?;
         let parents: Vec<ObjectId> = head.into_iter().collect();
@@ -627,32 +717,136 @@ impl Workspace {
         Ok(())
     }
 
-    /// Makes the working tree match `new` (files of `old` that are not in `new` are removed)
-    /// and writes the index for `new`.
-    fn checkout(&self, old: &Files, new: &Files) -> Result<(), VcsError> {
-        self.write_worktree(old, new)?;
+    /// Makes the working tree match `new` (the files of `old`, those of HEAD, that are not in
+    /// `new` are removed), then moves HEAD with `move_head` and writes the index for `new`. If the
+    /// files or HEAD cannot be written, both stay as they were; an index that cannot be written
+    /// is an error, but only command-line Git reads it.
+    fn checkout(
+        &self,
+        old: &Files,
+        new: &Files,
+        move_head: impl FnOnce(&Self) -> Result<(), VcsError>,
+    ) -> Result<(), VcsError> {
+        self.check_untracked(old, new)?;
         let tree = git::write_files(&self.repo, new)?;
+        self.write_worktree(old, new)?;
+        if let Err(e) = move_head(self) {
+            let _ = self.write_worktree(new, old);
+            return Err(e);
+        }
         self.write_index(tree)
     }
 
+    /// Refuses a checkout of `new` over `old` (the files of HEAD) that would overwrite a file
+    /// which no commit has. [`Self::require_clean`] does not see all of them: ignored files,
+    /// links, and what is inside a submodule or a repository of its own. A checkout does not
+    /// write into such a repository at all.
+    fn check_untracked(&self, old: &Files, new: &Files) -> Result<(), VcsError> {
+        let known: HashSet<String> = old.keys().map(|p| name_key(p)).collect();
+        let mut folders: HashMap<&str, bool> = HashMap::new();
+        for (path, (id, mode)) in new {
+            if old.contains_key(path) || is_submodule(*mode) {
+                continue;
+            }
+            path_check::check(path)?;
+            for (at, _) in path.match_indices('/') {
+                let folder = &path[..at];
+                let foreign = *folders.entry(folder).or_insert_with(|| {
+                    let inside = format!("{folder}/");
+                    is_repository(&self.root.join(folder))
+                        && !old.keys().any(|p| p.starts_with(&inside))
+                });
+                if foreign {
+                    return Err(in_the_way(path, folder));
+                }
+            }
+            let target = self.root.join(path);
+            let Ok(meta) = std::fs::symlink_metadata(&target) else {
+                continue;
+            };
+            if meta.is_dir() || known.contains(&name_key(path)) {
+                continue; // see `check_place`; a rename that changes only the case
+            }
+            let same = meta.is_file()
+                && gix::objs::compute_hash(
+                    self.repo.object_hash(),
+                    Kind::Blob,
+                    &std::fs::read(&target)?,
+                )
+                .git()?
+                    == *id;
+            if !same {
+                return Err(in_the_way(path, path));
+            }
+        }
+        Ok(())
+    }
+
     /// The files of `new` that a checkout over `old` has to write, after checking that every
-    /// one of them stays inside the workspace and out of `.git`. Nothing is written if one does
-    /// not.
+    /// one of them stays inside the workspace and out of `.git`, and that nothing is in its place
+    /// that the checkout does not remove itself. Nothing is written if one does not pass.
     fn files_to_write<'a>(
         &self,
         old: &Files,
         new: &'a Files,
     ) -> Result<Vec<(&'a str, ObjectId)>, VcsError> {
+        let removed: HashSet<String> = old
+            .keys()
+            .filter(|p| !new.contains_key(*p))
+            .map(|p| name_key(p))
+            .collect();
         let mut out = Vec::new();
-        for (path, (id, _)) in new {
-            if old.get(path).map(|e| e.0) == Some(*id) && self.root.join(path).is_file() {
+        for (path, (id, mode)) in new {
+            let meta = std::fs::symlink_metadata(self.root.join(path)).ok();
+            let there = meta.as_ref().is_some_and(|m| {
+                m.is_file() || (is_link(*mode) && m.file_type().is_symlink()) || is_submodule(*mode)
+            });
+            if there && old.get(path).map(|e| e.0) == Some(*id) {
                 continue;
             }
             path_check::check(path)?;
             self.check_parents(path)?;
-            out.push((path.as_str(), *id));
+            // Nothing is written into the folder of a submodule.
+            if !(is_submodule(*mode) && meta.is_some_and(|m| m.is_dir())) {
+                self.check_place(path, &removed)?;
+            }
+            if !is_submodule(*mode) {
+                out.push((path.as_str(), *id));
+            }
         }
         Ok(out)
+    }
+
+    /// Refuses `path` if a file has the name of one of its folders, or a folder the name of the
+    /// file, unless all that is in the way is in `removed` ([`name_key`]).
+    fn check_place(&self, path: &str, removed: &HashSet<String>) -> Result<(), VcsError> {
+        for (at, _) in path.match_indices('/') {
+            let folder = &path[..at];
+            match std::fs::symlink_metadata(self.root.join(folder)) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) if removed.contains(&name_key(folder)) => return Ok(()),
+                Ok(_) => return Err(in_the_way(path, folder)),
+                Err(_) => return Ok(()),
+            }
+        }
+        if !std::fs::symlink_metadata(self.root.join(path)).is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+        // A folder: it goes away with its last file, so it must hold removed files only. Empty
+        // folders are nothing to Git.
+        let mut stack = vec![path.to_string()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(self.root.join(&dir))? {
+                let entry = entry?;
+                let inner = format!("{dir}/{}", entry.file_name().to_string_lossy());
+                if entry.file_type()?.is_dir() {
+                    stack.push(inner);
+                } else if !removed.contains(&name_key(&inner)) {
+                    return Err(in_the_way(path, &inner));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuses `path` if one of its folders is a link: the file would land outside the
@@ -685,39 +879,100 @@ impl Workspace {
         // A leftover of an earlier run; `create_new` then never writes through a link.
         let _ = std::fs::remove_file(&tmp);
         std::fs::File::create_new(&tmp)?.write_all(&data)?;
+        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+            remove_empty_folders(&target);
+        }
         std::fs::rename(&tmp, &target)?;
         Ok(())
     }
 
     /// Makes the working tree match `new` (files of `old` that are not in `new` are removed).
+    ///
+    /// Old files go first: a file may have become a folder or the other way round, and where the
+    /// file system ignores case, `Buck.jouleon` and `buck.jouleon` are the same file. If a step
+    /// fails, what was done before is taken back as far as `old` is in the object database; a
+    /// symbolic link comes back as a file with its target as text, which `status` takes as the
+    /// link.
     fn write_worktree(&self, old: &Files, new: &Files) -> Result<(), VcsError> {
-        for (path, id) in self.files_to_write(old, new)? {
-            self.write_file(path, id)?;
+        self.files_to_write(old, new)?;
+        let mut done = Vec::new();
+        let result = self.write_worktree_steps(old, new, &mut done);
+        if result.is_err() {
+            for path in done.iter().filter(|p| !old.contains_key(**p)) {
+                let _ = self.remove_file(path);
+            }
+            for path in done {
+                if let Some((id, _)) = old.get(path) {
+                    let _ = self.write_file(path, *id);
+                }
+            }
         }
+        result
+    }
+
+    /// The steps of [`Self::write_worktree`]; `done` gets the path of each file before it is
+    /// removed or after it was written.
+    fn write_worktree_steps<'a>(
+        &self,
+        old: &'a Files,
+        new: &'a Files,
+        done: &mut Vec<&'a str>,
+    ) -> Result<(), VcsError> {
         for path in old.keys() {
             // A name that may not be written is not ours to remove either.
             let ours = path_check::check(path).is_ok() && self.check_parents(path).is_ok();
             if ours && !new.contains_key(path) {
+                if !is_submodule(old[path].1) {
+                    done.push(path);
+                }
+                self.remove_file(path)?;
+            }
+        }
+        // Read again: where case is ignored, a removed name can also have been that of a file
+        // that stays.
+        for (path, id) in self.files_to_write(old, new)? {
+            self.write_file(path, id)?;
+            done.push(path);
+        }
+        for (path, (_, mode)) in new {
+            // As Git does: an empty folder marks a submodule that is not filled.
+            if is_submodule(*mode) && self.check_parents(path).is_ok() {
                 let target = self.root.join(path);
-                if target.is_file() {
+                // The file that the submodule replaces.
+                if std::fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir()) {
+                    done.push(path);
                     std::fs::remove_file(&target)?;
                 }
-                // Remove directories that became empty.
-                let mut dir = target.parent();
-                while let Some(d) = dir {
-                    if d == self.root || std::fs::remove_dir(d).is_err() {
-                        break;
-                    }
-                    dir = d.parent();
-                }
+                std::fs::create_dir_all(target)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Removes the file or link `path` (checked by the caller) and the folders that became
+    /// empty. The folder of a submodule is only removed if it is empty.
+    fn remove_file(&self, path: &str) -> Result<(), VcsError> {
+        let target = self.root.join(path);
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.is_dir() => {
+                let _ = std::fs::remove_dir(&target);
+            }
+            Ok(_) => std::fs::remove_file(&target)?,
+            Err(_) => {}
+        }
+        let mut dir = target.parent();
+        while let Some(d) = dir {
+            if d == self.root || std::fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
         }
         Ok(())
     }
 
     fn require_clean(&self) -> Result<(), VcsError> {
         let head_files = self.head_files()?;
-        let work = self.worktree_files(&head_files)?;
+        let work = self.worktree_files(&head_files, Blobs::HashOnly)?;
         let changes = Self::compare(&head_files, &work);
         if changes.is_empty() {
             Ok(())
@@ -873,8 +1128,7 @@ impl Workspace {
         let head_files = self.head_files()?;
         let Some(ours) = self.head_id()? else {
             let files = git::files(&self.repo, git::commit(&self.repo, theirs)?.tree)?;
-            self.checkout(&head_files, &files)?;
-            self.move_head(theirs, None)?;
+            self.checkout(&head_files, &files, |w| w.move_head(theirs, None))?;
             return Ok(PullOutcome::FastForward {
                 head: theirs.to_string(),
             });
@@ -884,8 +1138,7 @@ impl Workspace {
         }
         if git::is_ancestor(&self.repo, ours, theirs)? {
             let files = git::files(&self.repo, git::commit(&self.repo, theirs)?.tree)?;
-            self.checkout(&head_files, &files)?;
-            self.move_head(theirs, Some(ours))?;
+            self.checkout(&head_files, &files, |w| w.move_head(theirs, Some(ours)))?;
             return Ok(PullOutcome::FastForward {
                 head: theirs.to_string(),
             });
@@ -897,14 +1150,14 @@ impl Workspace {
         let their_files = git::files(&self.repo, git::commit(&self.repo, theirs)?.tree)?;
         // Before the user is asked about conflicts of a commit that cannot be checked out.
         self.files_to_write(&head_files, &their_files)?;
+        self.check_untracked(&head_files, &their_files)?;
         match merge_trees(&self.repo, &base, &head_files, &their_files, res)? {
             TreeMerge::Conflicts(c) => Ok(PullOutcome::Conflicts(c)),
             TreeMerge::Merged(files) => {
                 let tree = git::write_files(&self.repo, &files)?;
                 let id =
                     git::write_commit(&self.repo, tree, &[ours, theirs], &author.line(), message)?;
-                self.checkout(&head_files, &files)?;
-                self.move_head(id, Some(ours))?;
+                self.checkout(&head_files, &files, |w| w.move_head(id, Some(ours)))?;
                 Ok(PullOutcome::Merged {
                     head: id.to_string(),
                 })
@@ -1035,7 +1288,8 @@ impl Workspace {
     }
 
     /// Switches to branch `name` (created from `origin/<name>` if only that exists). The
-    /// working tree must be clean.
+    /// working tree must be clean. The files are written before HEAD moves, as in
+    /// [`Self::merge_commit`]; if that fails, the files and the branch stay as they were.
     pub fn switch_branch(&mut self, name: &str) -> Result<(), VcsError> {
         self.require_clean()?;
         let full = format!("refs/heads/{name}");
@@ -1050,10 +1304,11 @@ impl Workspace {
         let id = git::ref_id(&self.repo, &full)?
             .unwrap_or_else(|| ObjectId::null(self.repo.object_hash()));
         let new = git::files(&self.repo, git::commit(&self.repo, id)?.tree)?;
-        self.files_to_write(&old, &new)?;
-        std::fs::write(self.repo.git_dir().join("HEAD"), format!("ref: {full}\n"))?;
-        self.reopen()?;
-        self.checkout(&old, &new)
+        self.checkout(&old, &new, |w| {
+            std::fs::write(w.repo.git_dir().join("HEAD"), format!("ref: {full}\n"))?;
+            Ok(())
+        })?;
+        self.reopen()
     }
 
     /// Deletes the local branch `name` (not the current one). Its commits stay reachable from
@@ -1255,12 +1510,12 @@ impl Workspace {
         };
         Ok(CommitChanges {
             commit: self.info(id, &d),
-            files: self.file_diffs(&old, &new, None)?,
+            files: self.file_diffs(&old, &new, None, false)?,
         })
     }
 
     /// Files that differ from revision `from` to revision `to` (`to` = `None`: the working
-    /// tree), optionally only `path`, with readable changes.
+    /// tree), optionally only `path`, with readable changes. Writes nothing.
     pub fn diff(
         &self,
         from: &str,
@@ -1273,29 +1528,43 @@ impl Workspace {
         )?;
         let new = match to {
             Some(r) => git::files(&self.repo, git::commit(&self.repo, self.resolve(r)?)?.tree)?,
-            None => self.worktree_files(&self.head_files()?)?,
+            None => self.worktree_files(&self.head_files()?, Blobs::HashOnly)?,
         };
-        self.file_diffs(&old, &new, path)
+        self.file_diffs(&old, &new, path, to.is_none())
     }
 
+    /// Compares two states of the files. `on_disk`: `new` is the working tree, whose content is
+    /// not in the object database.
     fn file_diffs(
         &self,
         old: &Files,
         new: &Files,
         only: Option<&str>,
+        on_disk: bool,
     ) -> Result<Vec<FileDiff>, VcsError> {
         let mut out = Vec::new();
         for s in Self::compare(old, new) {
             if only.is_some_and(|p| p != s.path) {
                 continue;
             }
-            let changes = if s.status == ChangeStatus::Modified {
+            let is_file = |f: &Files| {
+                f.get(&s.path)
+                    .is_some_and(|e| !is_submodule(e.1) && !is_link(e.1))
+            };
+            let changes = if s.status == ChangeStatus::Modified && is_file(old) && is_file(new) {
                 let kind = ws::file_kind(&s.path);
-                let read = |f: &Files| -> Result<String, VcsError> {
-                    let (_, data) = git::read(&self.repo, f[&s.path].0)?;
-                    Ok(String::from_utf8_lossy(&data).into_owned())
+                let before = git::read(&self.repo, old[&s.path].0)?.1;
+                let after = if on_disk {
+                    std::fs::read(self.root.join(&s.path))?
+                } else {
+                    git::read(&self.repo, new[&s.path].0)?.1
                 };
-                ws::diff_files(kind, &read(old)?, &read(new)?).unwrap_or_default()
+                ws::diff_files(
+                    kind,
+                    &String::from_utf8_lossy(&before),
+                    &String::from_utf8_lossy(&after),
+                )
+                .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -1308,13 +1577,14 @@ impl Workspace {
         Ok(out)
     }
 
-    /// The content of `path` at revision `rev`, `None` if the file does not exist there.
+    /// The content of `path` at revision `rev`, `None` if the file does not exist there (or is a
+    /// submodule).
     pub fn file_at(&self, rev: &str, path: &str) -> Result<Option<String>, VcsError> {
         let files = git::files(
             &self.repo,
             git::commit(&self.repo, self.resolve(rev)?)?.tree,
         )?;
-        match files.get(path) {
+        match files.get(path).filter(|e| !is_submodule(e.1)) {
             Some((id, _)) => {
                 let (_, data) = git::read(&self.repo, *id)?;
                 Ok(Some(String::from_utf8_lossy(&data).into_owned()))
@@ -1342,7 +1612,7 @@ impl Workspace {
     /// Returns the paths that changed on disk.
     pub fn discard_changes(&self, paths: Option<&[String]>) -> Result<Vec<String>, VcsError> {
         let head = self.head_files()?;
-        let work = self.worktree_files(&head)?;
+        let work = self.worktree_files(&head, Blobs::HashOnly)?;
         let mut changed: Vec<String> = Self::compare(&head, &work)
             .into_iter()
             .map(|c| c.path)
@@ -1403,12 +1673,15 @@ impl Workspace {
 
     /// Restores `path` to its state at revision `rev` (removes it if it did not exist there)
     /// and commits that as a new commit; history is never rewritten. Other uncommitted changes
-    /// stay uncommitted. Returns the new commit, `None` if the file was already in that state.
+    /// stay uncommitted. Returns the new commit, `None` if the current commit already has that
+    /// state; a file that was deleted without a commit is then written again.
     ///
     /// # Errors
     ///
-    /// [`VcsError::Invalid`] if `path` leaves the workspace, or if neither `rev` nor the current
-    /// commit has that file; file and Git errors.
+    /// [`VcsError::UncommittedChanges`] if the file has content that is in neither of the two
+    /// versions and would be lost (commit or discard it first); [`VcsError::Invalid`] if `path`
+    /// leaves the workspace or is a submodule, or if neither `rev` nor the current commit has
+    /// that file; file and Git errors.
     pub fn restore(
         &self,
         rev: &str,
@@ -1428,6 +1701,13 @@ impl Workspace {
                 "`{path}` is neither in {rev} nor in the current version"
             )));
         }
+        let versions = [head_files.get(path), at.get(path)];
+        if versions.iter().flatten().any(|e| is_submodule(e.1)) {
+            return Err(VcsError::Invalid(format!(
+                "`{path}` is a submodule; restore it with Git"
+            )));
+        }
+        self.require_known_content(path, versions)?;
         let mut files = head_files.clone();
         match at.get(path) {
             Some(e) => {
@@ -1440,12 +1720,7 @@ impl Workspace {
         // Working tree: write or remove the file.
         match at.get(path) {
             Some((id, _)) => self.write_file(path, *id)?,
-            None => {
-                let target = self.root.join(path);
-                if target.is_file() {
-                    std::fs::remove_file(&target)?;
-                }
-            }
+            None => self.remove_file(path)?,
         }
         if files == head_files {
             return Ok(None);
@@ -1462,6 +1737,33 @@ impl Workspace {
         self.move_head(id, head)?;
         self.write_index(tree)?;
         Ok(Some(id.to_string()))
+    }
+
+    /// Refuses with [`VcsError::UncommittedChanges`] if `path` holds something on disk that is
+    /// none of `versions`. A missing file holds nothing.
+    fn require_known_content(
+        &self,
+        path: &str,
+        versions: [Option<&(ObjectId, EntryMode)>; 2],
+    ) -> Result<(), VcsError> {
+        let target = self.root.join(path);
+        let Ok(meta) = std::fs::symlink_metadata(&target) else {
+            return Ok(());
+        };
+        let known = if meta.file_type().is_symlink() {
+            versions[0].is_some_and(|e| is_link(e.1))
+        } else if meta.is_file() {
+            let data = std::fs::read(&target)?;
+            let id = gix::objs::compute_hash(self.repo.object_hash(), Kind::Blob, &data).git()?;
+            versions.iter().flatten().any(|e| e.0 == id)
+        } else {
+            false
+        };
+        if known {
+            Ok(())
+        } else {
+            Err(VcsError::UncommittedChanges(vec![path.to_string()]))
+        }
     }
 
     /// The URL of the host's page to open a pull/merge request from `branch` into `base`, for

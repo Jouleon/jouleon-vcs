@@ -240,8 +240,8 @@ fn pull_needs_a_clean_working_tree() {
     ));
 }
 
-/// A pull that breaks off while it writes the files (here: a folder is in the way; the same as a
-/// killed process) leaves the branch where it was, so nothing that was pulled is undone by the
+/// A pull that breaks off while it writes the files (here: a repository of its own is in the way,
+/// which `status` does not show; an empty folder would be removed) leaves the branch where it was, so nothing that was pulled is undone by the
 /// next commit.
 #[test]
 fn an_interrupted_pull_never_undoes_the_remote_change() {
@@ -255,12 +255,12 @@ fn an_interrupted_pull_never_undoes_the_remote_change() {
 
     let before = b.status().unwrap().head;
     let blocker = b.root().join(new);
-    std::fs::create_dir_all(&blocker).unwrap();
+    Workspace::init(&blocker, "Own", &bob()).unwrap();
     assert!(b.pull(None, &bob(), &Resolutions::default()).is_err());
     assert_eq!(b.status().unwrap().head, before, "the branch did not move");
 
     // The next automatic sync: commit what is there, pull, push. A's change survives.
-    std::fs::remove_dir(&blocker).unwrap();
+    std::fs::remove_dir_all(&blocker).unwrap();
     b.commit_all("Auto", &bob()).unwrap();
     b.pull(None, &bob(), &Resolutions::default()).unwrap();
     b.push(None).unwrap();
