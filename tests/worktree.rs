@@ -4,7 +4,9 @@
 
 mod common;
 use common::*;
-use jouleon_vcs::{ChangeStatus, PullOutcome, Resolutions, VcsError, Workspace};
+#[cfg(unix)]
+use jouleon_vcs::ChangeStatus;
+use jouleon_vcs::{PullOutcome, Resolutions, VcsError, Workspace};
 use std::path::{Path, PathBuf};
 
 /// Two clones of one remote; `a` has pushed `files`.
@@ -240,9 +242,11 @@ fn status_and_diff_write_nothing_into_the_repository() {
 // ---------------------------------------------------------------------------------------------
 // Links and submodules (#17)
 
+#[cfg(unix)]
 const SUB: &str = "1111111111111111111111111111111111111111";
 
 /// `ls-tree` lines of HEAD for the link and the submodule.
+#[cfg(unix)]
 fn special(w: &Workspace) -> String {
     git(w.root(), &["ls-tree", "HEAD", "link.md", "sub"])
 }
