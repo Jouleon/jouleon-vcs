@@ -16,6 +16,10 @@ All notable changes to `jouleon-vcs` are listed here. The format follows
   submodule); if a step fails, the files go back.
 - `status` and `diff` write nothing into the repository (#26).
 
+### Changed
+
+- Pin jouleon-io 10.0.2.
+
 ## [3.1.8] - 2026-12-28
 
 ### Changed
