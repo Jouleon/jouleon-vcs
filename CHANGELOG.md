@@ -4,6 +4,18 @@ All notable changes to `jouleon-vcs` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.9] - 2026-12-28
+
+### Fixed
+
+- `commit_all` keeps symbolic links and submodules (#17).
+- `restore` refuses files with uncommitted changes (#18).
+- Pull, merge and switch of the branch: a file can become a folder and the other way round (#19), a rename that
+  changes only upper and lower case keeps the file (#20), and HEAD moves after the files (#21). A file that no
+  commit has is never overwritten, also if `status` does not show it (ignored, inside another repository or a
+  submodule); if a step fails, the files go back.
+- `status` and `diff` write nothing into the repository (#26).
+
 ## [3.1.8] - 2026-12-28
 
 ### Changed
