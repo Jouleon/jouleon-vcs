@@ -347,6 +347,130 @@ fn a_repository_in_the_workspace_is_left_out() {
     assert_eq!(w.status().unwrap().changes, []);
 }
 
+/// Files that `status` does not show are the user's all the same: a pull names them.
+#[test]
+fn a_pull_does_not_write_into_another_repository_or_over_an_ignored_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = pair(tmp.path(), &[("a.md", "a")]);
+    Workspace::init(&b.root().join("lib"), "Own", &bob()).unwrap();
+    write(&b, "lib/README.md", "my local work");
+    std::fs::write(b.root().join(".git/info/exclude"), "local.md\n").unwrap();
+    write(&b, "local.md", "mine");
+    assert_eq!(b.status().unwrap().changes, []);
+    let head = b.status().unwrap().head;
+    let refused = |b: &mut Workspace, what: &str| {
+        let e = pull(b).unwrap_err().to_string();
+        assert!(e.contains(&format!("{what:?} is in the way")), "{e}");
+        assert_eq!(read(b, "lib/README.md"), "my local work");
+        assert_eq!(read(b, "local.md"), "mine");
+        assert_eq!(read(b, "a.md"), "a");
+        assert_eq!(b.status().unwrap().head, head);
+        assert_eq!(b.status().unwrap().changes, []);
+    };
+
+    write(&a, "a.md", "new");
+    write(&a, "local.md", "theirs");
+    push_all(&mut a);
+    refused(&mut b, "local.md");
+
+    std::fs::remove_file(a.root().join("local.md")).unwrap();
+    write(&a, "lib/new.md", "theirs");
+    push_all(&mut a);
+    refused(&mut b, "lib");
+
+    std::fs::remove_dir_all(b.root().join("lib")).unwrap();
+    pull(&mut b).unwrap();
+    assert_eq!(read(&b, "lib/new.md"), "theirs");
+    // The same content is no loss.
+    write(&b, "local.md", "same");
+    write(&a, "local.md", "same");
+    push_all(&mut a);
+    pull(&mut b).unwrap();
+    assert_eq!(b.status().unwrap().changes, []);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_filled_submodule_is_not_overwritten_and_an_empty_one_makes_place() {
+    if !has_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = with_link_and_submodule(tmp.path());
+    pull(&mut b).unwrap();
+    // `b` (not filled) replaces the submodule by a file, then by a folder.
+    std::fs::remove_dir(b.root().join("sub")).unwrap();
+    write(&b, "sub", "file");
+    push_all(&mut b);
+    let e = pull(&mut a).unwrap_err().to_string();
+    assert!(e.contains("is in the way"), "{e}");
+    std::fs::remove_file(b.root().join("sub")).unwrap();
+    write(&b, "sub/main.c", "theirs");
+    push_all(&mut b);
+    let e = pull(&mut a).unwrap_err().to_string();
+    assert!(e.contains("is in the way"), "{e}");
+    assert_eq!(read(&a, "sub/main.c"), "int x;");
+    assert_eq!(a.status().unwrap().changes, []);
+
+    // Another device goes through all of it with an empty folder.
+    let url = b.remote_url().unwrap().unwrap();
+    let mut c = Workspace::clone_from(&url, &tmp.path().join("c"), None).unwrap();
+    c.create_branch("folder").unwrap();
+    let log = c.log(None, 10).unwrap();
+    // Newest first: folder, file, submodule.
+    for (name, k) in [("file", 1), ("submodule", 2)] {
+        git(c.root(), &["branch", name, &log[k].id]);
+    }
+    for name in ["file", "submodule", "folder", "submodule", "file", "folder"] {
+        c.switch_branch(name).unwrap();
+        assert_eq!(c.status().unwrap().changes, [], "{name}");
+        let sub = c.root().join("sub");
+        match name {
+            "file" => assert_eq!(read(&c, "sub"), "file"),
+            "folder" => assert_eq!(read(&c, "sub/main.c"), "theirs"),
+            _ => assert_eq!(names(&sub), Vec::<String>::new()),
+        }
+    }
+}
+
+/// Git does not know empty folders, so nobody could commit one that is in the way.
+#[test]
+fn empty_folders_make_place_for_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = pair(tmp.path(), &[("a.md", "a")]);
+    std::fs::create_dir_all(b.root().join("docs/empty/deep")).unwrap();
+    write(&a, "docs", "a file");
+    push_all(&mut a);
+    pull(&mut b).unwrap();
+    assert_eq!(read(&b, "docs"), "a file");
+}
+
+/// HEAD cannot be written: the files go back, so that the next commit does not mix branches.
+#[cfg(unix)]
+#[test]
+fn a_switch_whose_head_cannot_be_written_takes_the_files_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = Workspace::init(&tmp.path().join("w"), "W", &ada()).unwrap();
+    write(&w, "a.md", "main");
+    w.commit_all("Main", &ada()).unwrap().unwrap();
+    w.create_branch("other").unwrap();
+    w.switch_branch("other").unwrap();
+    write(&w, "a.md", "other");
+    w.commit_all("Other", &ada()).unwrap().unwrap();
+    w.switch_branch("main").unwrap();
+    let head = w.root().join(".git/HEAD");
+    let mode = |m| std::fs::set_permissions(&head, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o444);
+    // The superuser may write it all the same.
+    if std::fs::OpenOptions::new().write(true).open(&head).is_err() {
+        assert!(w.switch_branch("other").is_err());
+        assert_eq!(read(&w, "a.md"), "main");
+        assert_eq!(w.status().unwrap().changes, []);
+    }
+    mode(0o644);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Restore (#18)
 
